@@ -1355,6 +1355,9 @@ fn orphan_cleanup_recovers_sigkill_at_checkpoint_boundaries() {
         let _lease = crate::page_access_store::CacheRootLock::acquire(&root).unwrap();
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let r = runtime(&root, false, 0, 100);
+            if std::env::var("TALON_CHECKPOINT_CRASH_STAGE").as_deref() == Ok("after_log_rename") {
+                r.page_clock.set(10_000);
+            }
             r.serve_range(&request(0, 16)).await.unwrap();
             // Parent kills at the injected disk mutation boundary.
             if std::env::var("TALON_CHECKPOINT_CRASH_STAGE").as_deref() == Ok("last_page_unlink") {
@@ -1369,13 +1372,25 @@ fn orphan_cleanup_recovers_sigkill_at_checkpoint_boundaries() {
         });
         return;
     }
-    for stage in ["file_sync", "rename", "directory_sync", "last_page_unlink"] {
+    for stage in [
+        "file_sync",
+        "rename",
+        "directory_sync",
+        "after_log_rename",
+        "last_page_unlink",
+    ] {
         let root = tempfile::tempdir().unwrap();
         let ready = root.path().join("crash-ready");
-        let rt = tokio::runtime::Runtime::new().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
             let _lease = crate::page_access_store::CacheRootLock::acquire(root.path()).unwrap();
             let r = runtime(root.path(), false, 0, 100);
+            if stage == "after_log_rename" {
+                r.page_clock.set(9_000);
+            }
             r.serve_range(&request(0, 16)).await.unwrap();
             assert_eq!(r.checkpoint_access_times().await.blocks, 1);
         });
@@ -1405,7 +1420,7 @@ fn orphan_cleanup_recovers_sigkill_at_checkpoint_boundaries() {
         rt.block_on(async {
             // SIGKILL also releases the exclusive root lease.
             let _lease = crate::page_access_store::CacheRootLock::acquire(root.path()).unwrap();
-            for _ in 0..2 {
+            for restart in 0..2 {
                 let r = runtime(root.path(), false, 0, 100);
                 r.recover_page_file_cleanup().await;
                 let paged = r.paged.as_ref().unwrap();
@@ -1432,6 +1447,40 @@ fn orphan_cleanup_recovers_sigkill_at_checkpoint_boundaries() {
                 )
                 .unwrap();
                 assert!(!recovery.corrupt);
+                if stage == "after_log_rename" && restart == 0 {
+                    use crate::page_access_store::FAIL_CHECKPOINT;
+
+                    let log = dir
+                        .parent()
+                        .unwrap()
+                        .join(crate::page_access_shard::LOG_NAME);
+                    let before = std::fs::read(&log).unwrap();
+                    assert_eq!(recovery.journal.log_bytes, before.len() as u64);
+                    let block = r.page_lifecycle.block(&id());
+                    assert_eq!(block.last_access(0), Some(10_000));
+                    let deadline = || tokio::time::Instant::now() + Duration::from_secs(2);
+
+                    r.page_clock.set(20_000);
+                    r.serve_range(&request(0, 1)).await.unwrap();
+                    FAIL_CHECKPOINT.with(|fault| fault.set(Some("recovered_log_directory_sync")));
+                    let bytes = r.checkpoint_pages_on_shutdown(deadline(), 1024).await;
+                    FAIL_CHECKPOINT.with(|fault| fault.set(None));
+                    assert_eq!(bytes, 0);
+                    assert_eq!(std::fs::read(&log).unwrap(), before);
+                    assert!(block.dirty().is_some());
+                    assert!(r.checkpoint_pages_on_shutdown(deadline(), 1024).await > 0);
+                    assert!(block.dirty().is_none());
+
+                    // Subsequent appends in this process have no directory barrier.
+                    r.page_clock.set(30_000);
+                    r.serve_range(&request(0, 1)).await.unwrap();
+                    FAIL_CHECKPOINT.with(|fault| fault.set(Some("recovered_log_directory_sync")));
+                    let bytes = r.checkpoint_pages_on_shutdown(deadline(), 1024).await;
+                    FAIL_CHECKPOINT.with(|fault| fault.set(None));
+                    assert!(bytes > 0);
+                } else if stage == "after_log_rename" {
+                    assert_eq!(r.page_lifecycle.block(&id()).last_access(0), Some(30_000));
+                }
                 assert_eq!(
                     recovery
                         .records
@@ -2015,6 +2064,135 @@ async fn page_shutdown_flush_obeys_the_deadline_and_byte_budget() {
         0,
         "healthy recovery must retain the existing checkpoint"
     );
+}
+
+#[test]
+fn shutdown_checkpoint_records_synced_progress_with_the_blocking_pool_held() {
+    use crate::page_access_shard::{self, FRAME_BYTES};
+    use std::sync::mpsc;
+
+    fn hold_blocking_worker(release: mpsc::Receiver<()>) {
+        let (ready, started) = mpsc::channel();
+        tokio::task::spawn_blocking(move || {
+            ready.send(()).unwrap();
+            let _ = release.recv();
+        });
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    const PAGES: u32 = 6000;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let r = runtime(root.path(), false, 0, 100);
+        let mut wide = id();
+        wide.block_size = PAGES * 16;
+        let block = r.page_lifecycle.block(&wide);
+        let dir = r.paged.as_ref().unwrap().dir_for(&wide);
+        let shard_dir = dir.parent().unwrap();
+        std::fs::create_dir_all(shard_dir).unwrap();
+        for page in 0..PAGES {
+            block.register_fixture(PageIndex(page), Some(10_000), 10_000, true);
+        }
+        assert_eq!(r.checkpoint_access_times().await.blocks, 1);
+        let log = shard_dir.join(page_access_shard::LOG_NAME);
+        let initial = std::fs::metadata(&log).unwrap().len();
+        for page in 0..PAGES {
+            block
+                .acquire(PageIndex(page))
+                .unwrap()
+                .record_access_and_release(Some(20_000));
+        }
+
+        let (release, held) = mpsc::channel();
+        hold_blocking_worker(held);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(30);
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(2),
+            r.checkpoint_pages_on_shutdown(deadline, FRAME_BYTES * 2),
+        )
+        .await
+        .expect("pre-admission work waited for the blocking pool");
+        drop(release);
+        assert_eq!(bytes, 0);
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), initial);
+
+        let (release, held) = mpsc::channel();
+        super::page_maintenance::AFTER_ACCESS_FRAME_SYNC.with(|probe| {
+            probe.replace(Some(Box::new(|| hold_blocking_worker(held))));
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(3),
+            r.checkpoint_pages_on_shutdown(deadline, FRAME_BYTES * 2),
+        )
+        .await
+        .expect("post-sync work waited for the blocking pool");
+        drop(release);
+        assert!(bytes > FRAME_BYTES / 2 && bytes <= FRAME_BYTES);
+        assert_eq!(
+            std::fs::metadata(&log).unwrap().len(),
+            initial + bytes as u64
+        );
+        assert!(block.dirty().is_some());
+
+        assert_eq!(r.checkpoint_access_times().await.failures, 0);
+        assert!(block.dirty().is_none());
+        let mut updated = 0;
+        page_access_shard::recover(
+            shard_dir,
+            crate::page_lifecycle::disk_shard(&wide),
+            16,
+            |_, _, pages| {
+                updated += pages.iter().filter(|&&(_, age)| age == 20_000).count();
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            updated, PAGES as usize,
+            "retry must preserve the synced prefix"
+        );
+    });
+}
+
+#[tokio::test]
+async fn sealed_snapshot_with_an_unknown_page_allows_shutdown_deltas_across_restarts() {
+    use crate::page_access_shard::FILE_NAME;
+
+    let root = tempfile::tempdir().unwrap();
+    let r = runtime_with_paged_store(root.path(), false, 0);
+    r.serve_range(&request(0, 32)).await.unwrap();
+    drop(r);
+
+    let r = runtime(root.path(), false, 0, 100);
+    r.page_clock.set(10_000);
+    r.serve_range(&request(0, 1)).await.unwrap();
+    let dir = r.paged.as_ref().unwrap().dir_for(&id());
+    let snapshot = dir.parent().unwrap().join(FILE_NAME);
+    assert_eq!(r.checkpoint_access_times().await.blocks, 1);
+    let base = std::fs::read(&snapshot).unwrap();
+    drop(r);
+
+    for age in [10_000, 20_000] {
+        let r = runtime(root.path(), false, 0, 100);
+        let block = r.page_lifecycle.block(&id());
+        assert!(block.has_pages());
+        assert_eq!(r.logical_resident_bytes(), 32);
+        assert_eq!(block.last_access(0), Some(age));
+        assert_eq!(block.last_access(1), None);
+        assert_eq!(r.page_gc_metrics.missing.get(), 1);
+        assert_eq!(r.checkpoint_access_times().await.bytes, 0);
+        r.page_clock.set(age + 10_000);
+        r.serve_range(&request(0, 1)).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        assert!(r.checkpoint_pages_on_shutdown(deadline, 1024).await > 0);
+        assert_eq!(std::fs::read(&snapshot).unwrap(), base);
+    }
 }
 
 #[tokio::test]

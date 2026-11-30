@@ -56,6 +56,7 @@ pub(crate) struct JournalState {
     pub snapshot_bytes: u64,
     pub log_bytes: u64,
     pub full: bool,
+    recovered_log_needs_sync: bool,
 }
 
 impl Default for JournalState {
@@ -65,6 +66,7 @@ impl Default for JournalState {
             snapshot_bytes: 0,
             log_bytes: 0,
             full: true,
+            recovered_log_needs_sync: false,
         }
     }
 }
@@ -128,17 +130,20 @@ impl Flush {
         slots: &Arc<Semaphore>,
         bytes: usize,
     ) -> io::Result<OwnedSemaphorePermit> {
-        self.wait(async {
-            if let Some(budget) = budget.filter(|_| bytes != 0) {
-                budget.bytes(bytes).await;
-            }
-            slots
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("background I/O slots remain open")
-        })
-        .await
+        let permit = self
+            .wait(async {
+                if let Some(budget) = budget.filter(|_| bytes != 0) {
+                    budget.bytes(bytes).await;
+                }
+                slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("background I/O slots remain open")
+            })
+            .await?;
+        self.check()?;
+        Ok(permit)
     }
 }
 
@@ -234,12 +239,16 @@ pub(crate) fn recover(
         snapshot_bytes,
         log_bytes: 0,
         full: false,
+        recovered_log_needs_sync: false,
     };
     if let Some(mut log) = open_access(&dir.join(LOG_NAME))? {
         match read_header(&mut log, LOG_MAGIC)? {
             Some((id, size)) if id == generation && size == page_size => {
                 match replay(&mut log, shard, false, &mut apply)? {
-                    Some(end) => state.log_bytes = end,
+                    Some(end) => {
+                        state.log_bytes = end;
+                        state.recovered_log_needs_sync = true;
+                    }
                     None => state.full = true,
                 }
             }
@@ -388,14 +397,19 @@ impl<'a> Writer<'a> {
                 // Recovery can observe a snapshot rename before its directory
                 // was synced. Make that snapshot durable before retiring the
                 // previous generation's log.
-                sync_dir(dir, "before_log_directory_sync").await?;
+                mode.wait(sync_dir(dir, "before_log_directory_sync"))
+                    .await??;
+                mode.check()?;
+                // Once publication starts, finish the rename and directory sync.
                 let file = publish_log(dir, page_size, generation).await?;
                 start = HEADER as u64;
                 state.log_bytes = start;
                 file
             } else {
                 let path = dir.join(LOG_NAME);
-                let opened = tokio::fs::OpenOptions::new().write(true).open(path).await;
+                let opened = mode
+                    .wait(tokio::fs::OpenOptions::new().write(true).open(path))
+                    .await?;
                 let mut file = match opened {
                     Ok(file) => file,
                     Err(error) => {
@@ -403,11 +417,18 @@ impl<'a> Writer<'a> {
                         return Err(error.into());
                     }
                 };
-                if file.metadata().await?.len() != start {
+                if mode.wait(file.metadata()).await??.len() != start {
                     state.full = true;
                     anyhow::bail!("page access log length changed");
                 }
-                file.seek(io::SeekFrom::Start(start)).await?;
+                mode.wait(file.seek(io::SeekFrom::Start(start))).await??;
+                if state.recovered_log_needs_sync {
+                    // The matching log may survive a process restart after
+                    // rename but before its directory entry became durable.
+                    mode.wait(sync_dir(dir, "recovered_log_directory_sync"))
+                        .await??;
+                    state.recovered_log_needs_sync = false;
+                }
                 file
             }
         };
@@ -567,6 +588,7 @@ impl<'a> Writer<'a> {
                 snapshot_bytes: self.end,
                 log_bytes: HEADER as u64,
                 full: false,
+                recovered_log_needs_sync: false,
             };
             self.published = true;
         }
