@@ -3,7 +3,14 @@ use super::*;
 use crate::cache_reset::incompatible;
 use crate::fd_cache::FdCache;
 use crate::page_access_store::CacheRootLock;
-use std::{collections::BTreeMap, path::Path, sync::RwLock};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        RwLock,
+    },
+};
 use talon_core::{NamespaceId, WorkerConfig, DEFAULT_NAMESPACE};
 
 /// Bounds all namespace and credential-scope cache runtimes and disk directories.
@@ -37,6 +44,7 @@ pub(super) struct NamespaceRuntimes {
     membership: Arc<Mutex<Option<Arc<MembershipSnapshot>>>>,
     membership_changed: tokio::sync::watch::Sender<()>,
     workers: RwLock<BTreeMap<CacheIdentity, Arc<WorkerRuntime>>>,
+    checkpoints_stopped: AtomicBool,
     initialize: tokio::sync::Mutex<()>,
     initializers: Arc<Mutations>,
     config: WorkerConfig,
@@ -174,7 +182,7 @@ impl NamespaceRuntimes {
             Some(&self.journal_service),
             Some(self.background_budget.clone()),
         )?;
-        let catalog = crate::catalog::Catalog::with_service(
+        let catalog = crate::catalog::Catalog::open_deferred(
             &self.journal_service,
             &root,
             self.catalog_admission.clone(),
@@ -312,6 +320,11 @@ impl NamespaceRuntimes {
                 {
                     let mut workers = registry.workers.write().unwrap();
                     worker.refresh_tti_gauge();
+                    if registry.checkpoints_stopped.load(Ordering::Acquire) {
+                        worker.stop_storage_checkpoints();
+                    } else {
+                        worker.store.start_catalog_checkpoints();
+                    }
                     workers.insert(identity, worker.clone());
                 }
                 registry.membership_changed.send_replace(());
@@ -352,6 +365,14 @@ fn existing_directory(path: &Path) -> std::io::Result<bool> {
 }
 
 impl WorkerRuntime {
+    fn stop_storage_checkpoints(&self) {
+        self.store.stop_catalog_checkpoints();
+        if let Some(small) = &self.small {
+            small.stop_checkpoints();
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn checkpoint_catalog(&self) -> anyhow::Result<()> {
         self.store.checkpoint_catalog().await
     }
@@ -412,6 +433,18 @@ impl Worker {
                 })
                 .collect()
         })
+    }
+
+    pub(super) fn stop_storage_checkpoints(&self) {
+        if let Some(registry) = &self.registry {
+            let workers = registry.workers.read().unwrap();
+            registry.checkpoints_stopped.store(true, Ordering::Release);
+            for worker in workers.values() {
+                worker.stop_storage_checkpoints();
+            }
+        } else {
+            self.default_runtime.stop_storage_checkpoints();
+        }
     }
 
     pub(super) async fn drain_namespace_initializers(&self) {
@@ -485,6 +518,7 @@ impl Worker {
             membership: Arc::new(Mutex::new(None)),
             membership_changed: tokio::sync::watch::channel(()).0,
             workers: RwLock::new(BTreeMap::new()),
+            checkpoints_stopped: AtomicBool::new(false),
             initialize: tokio::sync::Mutex::new(()),
             initializers: Arc::new(Mutations::default()),
             config: config.clone(),
@@ -592,7 +626,13 @@ impl Worker {
                 }
             }
         }
-        let default_runtime = registry.workers.read().unwrap()[DEFAULT_NAMESPACE].clone();
+        let default_runtime = {
+            let workers = registry.workers.read().unwrap();
+            for worker in workers.values() {
+                worker.store.start_catalog_checkpoints();
+            }
+            workers[DEFAULT_NAMESPACE].clone()
+        };
         Ok(Self {
             default_runtime,
             registry: Some(registry),
@@ -3556,6 +3596,7 @@ page_tti_hours = 2
             (format!("a/scopes/{scope}"), scoped, b"cred"),
         ];
         for (path, worker, payload) in &identities {
+            worker.page_clock.set(10_000);
             worker
                 .commit_fetched_page(
                     &block(16),
@@ -3575,10 +3616,39 @@ page_tti_hours = 2
         assert!(!dir.path().join(crate::catalog::DIRECTORY).exists());
         assert!(!Arc::ptr_eq(&identities[0].1.index, &identities[1].1.index));
         assert!(!Arc::ptr_eq(&identities[1].1.index, &identities[2].1.index));
+        let baseline = identities[0].1.checkpoint_access_times().await;
+        assert_eq!((baseline.blocks, baseline.failures), (1, 0));
+        let active = &identities[0].1;
+        let shard = crate::page_lifecycle::disk_shard(&block(16));
+        let shard_path = |worker: &WorkerRuntime| {
+            worker
+                .paged
+                .as_ref()
+                .unwrap()
+                .root()
+                .join(format!("{shard:02x}"))
+        };
+        let snapshot = shard_path(active).join(crate::page_access_shard::FILE_NAME);
+        let old_snapshot = std::fs::read(&snapshot).unwrap();
+        let now = 10_001;
+        active.page_clock.set(now);
+        active
+            .page_lifecycle
+            .block(&block(16))
+            .acquire(PageIndex(0))
+            .unwrap()
+            .record_access(now);
+
         let background = super::super::background::WorkerBackground::start(root.clone(), &cfg);
         background.shutdown().await;
+        assert_eq!(std::fs::read(snapshot).unwrap(), old_snapshot);
+        for (_, worker, _) in &identities[1..] {
+            assert!(!shard_path(worker)
+                .join(crate::page_access_shard::FILE_NAME)
+                .exists());
+        }
         for (_, worker, _) in &identities {
-            assert!(worker
+            assert!(!worker
                 .store
                 .root()
                 .join(crate::catalog::DIRECTORY)
@@ -3600,6 +3670,10 @@ page_tti_hours = 2
                 .find(|w| w.store.root() == dir.path().join(&path))
                 .unwrap();
             assert_eq!(worker.index.len(), 1);
+            assert_eq!(
+                worker.page_lifecycle.block(&block(16)).last_access(0),
+                (path == "default/shared").then_some(now)
+            );
             assert_eq!(
                 worker
                     .paged

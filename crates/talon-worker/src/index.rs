@@ -1691,7 +1691,8 @@ impl BlockIndex {
         }
         let cursor = entries.slot(&key).unwrap();
         if let Some(old) = replaced.filter(|old| old.paged) {
-            self.page_work.detached(&key, cursor, Some(&old.attached));
+            self.page_work
+                .detached(&key, cursor, Some(&old.attached), None);
         }
         if pages != 0 {
             self.page_work.mark_structural(&key, cursor);
@@ -1972,7 +1973,8 @@ impl BlockIndex {
         let slot = entries.get_mut(id)?;
         let entry = slot.resident.take()?;
         if entry.paged {
-            self.page_work.detached(&key, cursor, Some(&entry.attached));
+            self.page_work
+                .detached(&key, cursor, Some(&entry.attached), None);
         } else {
             entry.attached.store(false, Ordering::Release);
         }

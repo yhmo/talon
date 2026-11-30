@@ -131,7 +131,7 @@ impl WorkerBackground {
                                 / crate::page_lifecycle::SHARDS as u64)
                                 .max(1),
                         ) {
-                            namespace.checkpoint_next_shard().await;
+                            namespace.checkpoint_periodic(&stop).await;
                         }
                         if due(
                             &last_small,
@@ -253,11 +253,7 @@ impl WorkerBackground {
     pub fn begin_shutdown(&self) {
         self.scheduler.begin_shutdown();
         self.worker.default_runtime().stop_background_heads();
-        for namespace in self.worker.namespace_runtimes() {
-            if let Some(small) = &namespace.small {
-                small.stop_checkpoints();
-            }
-        }
+        self.worker.stop_storage_checkpoints();
     }
 
     /// Stop admission, finish active maintenance and owned mutations, then flush access metadata
@@ -280,7 +276,7 @@ impl WorkerBackground {
                 }
             }
         }
-        // All namespaces share one short window for advisory Small Store deltas.
+        // All namespaces share one short window for advisory access deltas.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         for namespace in &namespaces {
             if let Some(small) = &namespace.small {
@@ -294,11 +290,14 @@ impl WorkerBackground {
                 }
             }
         }
+        let mut page_bytes = 16 << 20;
         for namespace in namespaces {
-            namespace.checkpoint_access_times().await;
-            if let Err(error) = namespace.checkpoint_catalog().await {
-                tracing::error!(%error, "cache catalog shutdown checkpoint failed");
+            if page_bytes == 0 || tokio::time::Instant::now() >= deadline {
+                break;
             }
+            page_bytes -= namespace
+                .checkpoint_pages_on_shutdown(deadline, page_bytes)
+                .await;
         }
     }
 }
