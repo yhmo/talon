@@ -24,7 +24,7 @@ pub(crate) const FILE_NAME: &str = "access.shard";
 pub(crate) const TEMP_PREFIX: &str = "access.shard.tmp.";
 const HEADER: usize = 20;
 const FRAME_HEADER: usize = 12;
-const GROUP_HEADER: usize = 11;
+pub(crate) const GROUP_HEADER: usize = 11;
 pub(crate) const PAGE_BYTES: usize = 12;
 pub(crate) const FRAME_BYTES: usize = 64 << 10;
 const MAX_BODY: usize = FRAME_BYTES - FRAME_HEADER;
@@ -98,6 +98,10 @@ impl Flush {
             Self::Periodic(_) => usize::MAX,
             Self::Shutdown { bytes, .. } => *bytes,
         }
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        matches!(self, Self::Shutdown { .. })
     }
 
     pub async fn wait<T>(&self, work: impl Future<Output = T>) -> io::Result<T> {
@@ -381,10 +385,13 @@ impl<'a> Writer<'a> {
             tokio::fs::File::from_std(file)
         } else {
             if initialized {
-                let mut file = publish_log(dir, page_size, generation).await?;
+                // Recovery can observe a snapshot rename before its directory
+                // was synced. Make that snapshot durable before retiring the
+                // previous generation's log.
+                sync_dir(dir, "before_log_directory_sync").await?;
+                let file = publish_log(dir, page_size, generation).await?;
                 start = HEADER as u64;
                 state.log_bytes = start;
-                file.seek(io::SeekFrom::Start(start)).await?;
                 file
             } else {
                 let path = dir.join(LOG_NAME);
@@ -430,7 +437,19 @@ impl<'a> Writer<'a> {
         Ok(writer)
     }
 
-    pub async fn push(
+    pub async fn push_ages(
+        &mut self,
+        address: Address,
+        pages: &[(u32, u64)],
+    ) -> anyhow::Result<()> {
+        self.push(address, false, pages).await
+    }
+
+    pub async fn push_tombstone(&mut self, address: Address) -> anyhow::Result<()> {
+        self.push(address, true, &[]).await
+    }
+
+    async fn push(
         &mut self,
         address: Address,
         mut replace: bool,
@@ -458,6 +477,22 @@ impl<'a> Writer<'a> {
             }
             replace = false;
             pages = &pages[count..];
+        }
+        Ok(())
+    }
+
+    pub fn frame_capacity(&self) -> usize {
+        MAX_BODY.min(
+            self.mode
+                .byte_limit()
+                .saturating_sub(self.written())
+                .saturating_sub(FRAME_HEADER),
+        )
+    }
+
+    pub async fn flush_frame(&mut self) -> anyhow::Result<()> {
+        if !self.body.is_empty() {
+            self.frame().await?;
         }
         Ok(())
     }
@@ -513,9 +548,7 @@ impl<'a> Writer<'a> {
     }
 
     pub async fn finish(&mut self, state: &mut JournalState) -> anyhow::Result<()> {
-        if !self.body.is_empty() {
-            self.frame().await?;
-        }
+        self.flush_frame().await?;
         if self.temp.is_some() {
             self.frame().await?; // Empty frame seals the snapshot.
             let _io = self.mode.grant(self.budget, self.slots, HEADER).await?;
@@ -527,9 +560,7 @@ impl<'a> Writer<'a> {
             crate::page_access_store::checkpoint_fault("rename")?;
             let target = self.dir.join(FILE_NAME);
             tokio::task::spawn_blocking(move || path.persist(target)).await??;
-            #[cfg(test)]
-            crate::page_access_store::checkpoint_fault("directory_sync")?;
-            sync_dir(self.dir).await?;
+            sync_dir(self.dir, "directory_sync").await?;
             publish_log(self.dir, self.page_size, self.generation).await?;
             *state = JournalState {
                 generation: self.generation,
@@ -567,8 +598,11 @@ fn temporary(dir: &Path) -> io::Result<(File, tempfile::TempPath)> {
         .map(|temp| temp.into_parts())
 }
 
-async fn sync_dir(dir: &Path) -> io::Result<()> {
-    tokio::fs::File::open(dir).await?.sync_all().await
+async fn sync_dir(dir: &Path, _stage: &'static str) -> anyhow::Result<()> {
+    #[cfg(test)]
+    crate::page_access_store::checkpoint_fault(_stage)?;
+    tokio::fs::File::open(dir).await?.sync_all().await?;
+    Ok(())
 }
 
 /// A new header is published only after the corresponding snapshot is durable.
@@ -583,10 +617,10 @@ async fn publish_log(
         std::io::Write::write_all(&mut file, &header(LOG_MAGIC, page_size, generation))?;
         file.sync_all()?;
         temp.persist(root.join(LOG_NAME))?;
-        File::open(&root)?.sync_all()?;
         Ok::<_, anyhow::Error>(file)
     })
     .await??;
+    sync_dir(dir, "after_log_rename").await?;
     Ok(tokio::fs::File::from_std(file))
 }
 

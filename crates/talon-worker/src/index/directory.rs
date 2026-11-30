@@ -475,12 +475,6 @@ impl Directory {
                     }
                     self.rows.put(handle, geometry);
                 }
-                if let Some(key) = &key {
-                    if self.rows.geometry(handle, kind).unwrap().page_count() as u64 > before.pages
-                    {
-                        self.page_work.mark_structural(key, slot);
-                    }
-                }
             }
             _ => {
                 if let Some(key) = &key {
@@ -500,7 +494,7 @@ impl Directory {
                                         if state.retry_pending() {
                                             self.page_work.cancel_retry(slot, page);
                                         }
-                                        self.page_work.mark_structural(key, slot);
+                                        self.page_work.require_snapshot(key);
                                     }
                                 }
                             }

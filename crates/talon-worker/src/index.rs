@@ -377,19 +377,45 @@ fn with_legacy_pages<T>(
     exclusive: bool,
     f: impl FnOnce(PageSet<'_>) -> T,
 ) -> Option<T> {
-    let block = entry.resident.as_ref()?.block.read().unwrap();
-    let block = block.as_ref()?;
+    legacy_pages(entry, exclusive, false, f).unwrap()
+}
+
+fn legacy_pages<T>(
+    entry: &DirectoryEntry,
+    exclusive: bool,
+    nonblocking: bool,
+    f: impl FnOnce(PageSet<'_>) -> T,
+) -> std::io::Result<Option<T>> {
+    let Some(entry) = &entry.resident else {
+        return Ok(None);
+    };
+    let block = if nonblocking {
+        checkpoint_lock(entry.block.try_read())?
+    } else {
+        entry.block.read().unwrap()
+    };
+    let Some(block) = block.as_ref() else {
+        return Ok(None);
+    };
     let IndexedUnits::Paged(table) = &block.units else {
-        return None;
+        return Ok(None);
     };
     let count = block.materialized_pages() as usize;
-    if exclusive {
+    let value = if nonblocking {
+        let rows = checkpoint_lock(table.try_write())?;
+        f(PageSet::Legacy(&rows, table, count))
+    } else if exclusive {
         let rows = table.write().unwrap();
-        Some(f(PageSet::Legacy(&rows, table, count)))
+        f(PageSet::Legacy(&rows, table, count))
     } else {
         let rows = table.read().unwrap();
-        Some(f(PageSet::Legacy(&rows, table, count)))
-    }
+        f(PageSet::Legacy(&rows, table, count))
+    };
+    Ok(Some(value))
+}
+
+pub(crate) fn checkpoint_lock<T>(guard: std::sync::TryLockResult<T>) -> std::io::Result<T> {
+    crate::runtime::uncontended(guard).ok_or_else(|| std::io::ErrorKind::Interrupted.into())
 }
 
 fn paged_key_at(entries: &Directory, catalog: bool, slot: usize) -> Option<&BlockKey> {
@@ -513,6 +539,14 @@ impl BlockIndex {
     pub(crate) fn with_slot_ceiling<T>(&self, capture: impl FnOnce(usize) -> T) -> T {
         let entries = self.entries.read().unwrap();
         capture(entries.slot_count())
+    }
+
+    pub(crate) fn try_with_slot_ceiling<T>(
+        &self,
+        capture: impl FnOnce(usize) -> T,
+    ) -> std::io::Result<T> {
+        let entries = checkpoint_lock(self.entries.try_read())?;
+        Ok(capture(entries.slot_count()))
     }
 
     /// Advance one occupied row. An occupied row without ordinary policy
@@ -1087,6 +1121,22 @@ impl BlockIndex {
             let (key, entry) = entries.at(slot)?;
             with_legacy_pages(entry, exclusive, |rows| f(key, rows))
         }
+    }
+
+    pub(crate) fn try_checkpoint_pages<T>(
+        &self,
+        slot: usize,
+        f: impl FnOnce(&BlockKey, PageSet<'_>) -> T,
+    ) -> std::io::Result<Option<T>> {
+        if self.catalog {
+            let entries = checkpoint_lock(self.entries.try_write())?;
+            return Ok(with_catalog_pages(&entries, slot, f));
+        }
+        let entries = checkpoint_lock(self.entries.try_read())?;
+        let Some((key, entry)) = entries.at(slot) else {
+            return Ok(None);
+        };
+        legacy_pages(entry, true, true, |rows| f(key, rows))
     }
 
     /// Locate and inspect the next occupied slot under the same directory lock.
@@ -1694,9 +1744,6 @@ impl BlockIndex {
             self.page_work
                 .detached(&key, cursor, Some(&old.attached), None);
         }
-        if pages != 0 {
-            self.page_work.mark_structural(&key, cursor);
-        }
         let position = entries.slot(&id).expect("committed directory slot");
         let clock = entries.clock(position);
         self.compact.invalidate_block(position);
@@ -1823,7 +1870,7 @@ impl BlockIndex {
                 if self.page_work.tracking() {
                     pages.track_age(page.0);
                 }
-                self.page_work.added_page(&entry.meta.id, cursor, attached);
+                self.page_work.added_page(cursor, attached);
             }
             entry.charged_bytes = entry
                 .charged_bytes
