@@ -53,6 +53,7 @@ and no whole data can register an empty whole store on first startup.
   <namespace>/shared/paged/
     ab/
       access.shard
+      access.log
       disk-<disk-id>.pages/
         0.page
         1.page
@@ -70,7 +71,8 @@ that same service. The service owns the dedicated runtime/ring and the root
 lease; neither adapter starts another journal thread. Stream state, checkpoints,
 LSNs and failure status remain independent across scopes. Whole and paged stores
 within one scope share a catalog and its failure state. Small objects are not
-entered into that catalog. Shutdown checkpoints every initialized scope.
+entered into that catalog. Shutdown stops scheduling storage checkpoints and
+drains admitted mutations. Persisted catalog records remain available for replay.
 
 The shared engine bounds queued and in-flight requests by both count and encoded
 bytes, reserving admission before encoding. Catalog business admission separately
@@ -138,9 +140,9 @@ unfinished intents before serving traffic:
   residency; it can subsequently be fetched from origin again.
 - An unfinished delete retries the recorded page paths. Capacity is not made
   available until this cleanup succeeds.
-- Each cleaned intent receives a durable Resolve record, then the reconciled state
-  is checkpointed before any path can be reused. Failure
-  stops startup, so stale intents cannot later delete newly admitted pages.
+- Each cleaned intent receives a durable Resolve record before startup can
+  admit writes. Failure stops startup. Replay of Resolve prevents stale
+  intents from deleting newly admitted pages.
 
 Recovery also tolerates interruption during this cleanup: the previous catalog
 still contains the intents, and the filesystem operations are idempotent. It
@@ -148,8 +150,8 @@ does not require a separate persistent page generation because all old intents
 are resolved before new mutations are admitted, and concurrent mutations obey
 the same-key gates. Transaction IDs are never reused after a checkpoint.
 
-The shared engine checkpoints after its configured log-byte threshold and at
-orderly Worker background shutdown. Before acknowledging writes into a new log,
+The shared engine checkpoints after its configured log-byte threshold.
+Before acknowledging writes into a new log,
 it publishes a recovery set containing the old snapshot, old log and new log.
 At that boundary the adapter copies the store descriptors and pending intents,
 takes a reference to each 256-slot slab, and eagerly collects the Whole overlap
@@ -173,8 +175,12 @@ rows were deleted and initializes visible residency totals. The runtime
 initializes capacity policy state on the recovered rows before serving traffic.
 For ordinary residency, CLOCK walks occupied directory slots and examines the
 resident units in each slot. Namespace and scope discovery and access-time shard
-restoration still run at startup. Access timestamps remain sampled in
-`access.shard`. Ordinary read hits do not write residency log records.
+restoration still run at startup. Each paged shard stores advisory ages in a
+sealed `access.shard` and a matching-generation `access.log`. Age updates are
+sparse and independently replayable at frame boundaries. Periodic snapshots
+capture structure changes that cannot be represented by sparse ages and block
+tombstones. Shutdown attempts only bounded advisory appends to eligible shards.
+Ordinary read hits do not write residency log records.
 
 Catalog deletion and recovery clean up the `disk-*.pages` directories.
 Background file cleanup still handles legacy empty directories and old temporary

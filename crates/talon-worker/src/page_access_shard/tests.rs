@@ -134,6 +134,65 @@ async fn snapshot_rename_never_matches_a_surviving_log() {
     assert_eq!(std::fs::read(&log).unwrap(), stale);
 }
 
+#[tokio::test]
+async fn recovered_snapshot_syncs_directory_before_replacing_the_old_log() {
+    use crate::page_access_store::FAIL_CHECKPOINT;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let log = dir.join(LOG_NAME);
+    let mut state = JournalState::default();
+    let id = address(1);
+    write(dir, &mut state, true, &[(id, false, &[(0, 100)])])
+        .await
+        .unwrap();
+    write(dir, &mut state, false, &[(id, false, &[(0, 110)])])
+        .await
+        .unwrap();
+    let old_log = std::fs::read(&log).unwrap();
+    let old_generation = state.generation;
+
+    FAIL_CHECKPOINT.with(|fault| fault.set(Some("directory_sync")));
+    let result = write(dir, &mut state, true, &[(id, false, &[(0, 150)])]).await;
+    FAIL_CHECKPOINT.with(|fault| fault.set(None));
+    assert!(result.is_err());
+    assert_eq!(state.generation, old_generation);
+
+    // A process restart sees the new snapshot rename but the old log.
+    let replay = || load(dir, SHARD, SIZE, 200).unwrap();
+    let reopened = replay();
+    assert_eq!(reopened.journal.log_bytes, 0);
+    assert!(!reopened.journal.full);
+    assert_eq!(reopened.records[&id].records[&0], 150);
+    let new_generation = reopened.journal.generation;
+    let mut state = reopened.journal;
+
+    FAIL_CHECKPOINT.with(|fault| fault.set(Some("before_log_directory_sync")));
+    let result = write(dir, &mut state, false, &[(id, false, &[(0, 170)])]).await;
+    FAIL_CHECKPOINT.with(|fault| fault.set(None));
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&log).unwrap(), old_log);
+    assert_eq!(state.log_bytes, 0);
+
+    FAIL_CHECKPOINT.with(|fault| fault.set(Some("after_log_rename")));
+    let result = write(dir, &mut state, false, &[(id, false, &[(0, 170)])]).await;
+    FAIL_CHECKPOINT.with(|fault| fault.set(None));
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read(&log).unwrap(),
+        header(LOG_MAGIC, SIZE, new_generation)
+    );
+    assert_eq!(replay().records[&id].records[&0], 150);
+    // Simulate the old log surviving the second power loss. The snapshot
+    // directory sync already made the new base durable.
+    std::fs::write(&log, old_log).unwrap();
+    let mut state = replay().journal;
+    write(dir, &mut state, false, &[(id, false, &[(0, 170)])])
+        .await
+        .unwrap();
+    assert_eq!(replay().records[&id].records[&0], 170);
+}
+
 #[test]
 fn recovery_keeps_io_errors_distinct_from_invalid_format() {
     let root = tempfile::tempdir().unwrap();

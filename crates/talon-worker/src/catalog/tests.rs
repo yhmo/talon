@@ -1034,14 +1034,6 @@ async fn catalog_page_pins_survive_row_moves_and_ignore_reused_slots() {
     let disk = catalog.disk_id("paged", &id).unwrap().unwrap();
     let state = lifecycle.block(&id);
     let shard = disk_shard(&id);
-    // An existing access base requires a delta tombstone.
-    lifecycle.set_checkpoint_journal(
-        shard,
-        crate::page_access_shard::JournalState {
-            generation: 1,
-            ..Default::default()
-        },
-    );
     let [slot]: [usize; 1] = lifecycle.recovery_slots()[shard]
         .as_slice()
         .try_into()
@@ -1071,8 +1063,10 @@ async fn catalog_page_pins_survive_row_moves_and_ignore_reused_slots() {
     let (_, membership, changed) = lifecycle.checkpoint_start(shard);
     assert!(changed);
     assert_eq!(
-        lifecycle.checkpoint_journal(shard, membership).1,
-        vec![crate::page_access_shard::Address::Catalog(disk)]
+        lifecycle
+            .checkpoint_tombstones(shard, membership, 1, false)
+            .unwrap(),
+        [(membership, crate::page_access_shard::Address::Catalog(disk))]
     );
     paged
         .commit_page(&id, PageIndex(2), 16, body)
