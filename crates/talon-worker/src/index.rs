@@ -31,6 +31,7 @@ use crate::eviction::{
     AccessHandle, BlockActivity, LegacyBlockActivity, PolicyEntry, PolicyState, SharedUnit,
     UnitKey, UnitKind,
 };
+use crate::page_access_shard::Preparation;
 use crate::page_lifecycle::{PageEntry, PageReadGuard, PageRows, PageSet, PageTable, PageWork};
 
 use talon_core::{BlockForm, BlockId, BlockMeta, PageIndex, PresentBitmap};
@@ -377,23 +378,19 @@ fn with_legacy_pages<T>(
     exclusive: bool,
     f: impl FnOnce(PageSet<'_>) -> T,
 ) -> Option<T> {
-    legacy_pages(entry, exclusive, false, f).unwrap()
+    legacy_pages(entry, exclusive, Preparation::Wait, f).unwrap()
 }
 
 fn legacy_pages<T>(
     entry: &DirectoryEntry,
     exclusive: bool,
-    nonblocking: bool,
+    preparation: Preparation<'_>,
     f: impl FnOnce(PageSet<'_>) -> T,
 ) -> std::io::Result<Option<T>> {
     let Some(entry) = &entry.resident else {
         return Ok(None);
     };
-    let block = if nonblocking {
-        checkpoint_lock(entry.block.try_read())?
-    } else {
-        entry.block.read().unwrap()
-    };
+    let block = preparation.lock(|| entry.block.try_read(), || entry.block.read())?;
     let Some(block) = block.as_ref() else {
         return Ok(None);
     };
@@ -401,21 +398,14 @@ fn legacy_pages<T>(
         return Ok(None);
     };
     let count = block.materialized_pages() as usize;
-    let value = if nonblocking {
-        let rows = checkpoint_lock(table.try_write())?;
-        f(PageSet::Legacy(&rows, table, count))
-    } else if exclusive {
-        let rows = table.write().unwrap();
+    let value = if exclusive {
+        let rows = preparation.lock(|| table.try_write(), || table.write())?;
         f(PageSet::Legacy(&rows, table, count))
     } else {
         let rows = table.read().unwrap();
         f(PageSet::Legacy(&rows, table, count))
     };
     Ok(Some(value))
-}
-
-pub(crate) fn checkpoint_lock<T>(guard: std::sync::TryLockResult<T>) -> std::io::Result<T> {
-    crate::runtime::uncontended(guard).ok_or_else(|| std::io::ErrorKind::Interrupted.into())
 }
 
 fn paged_key_at(entries: &Directory, catalog: bool, slot: usize) -> Option<&BlockKey> {
@@ -541,11 +531,12 @@ impl BlockIndex {
         capture(entries.slot_count())
     }
 
-    pub(crate) fn try_with_slot_ceiling<T>(
+    pub(crate) fn checkpoint_slot_ceiling<T>(
         &self,
+        preparation: Preparation<'_>,
         capture: impl FnOnce(usize) -> T,
     ) -> std::io::Result<T> {
-        let entries = checkpoint_lock(self.entries.try_read())?;
+        let entries = preparation.lock(|| self.entries.try_read(), || self.entries.read())?;
         Ok(capture(entries.slot_count()))
     }
 
@@ -1086,6 +1077,12 @@ impl BlockIndex {
         work(&mut self.entries.write().unwrap())
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_directory_reader<T>(&self, work: impl FnOnce() -> T) -> T {
+        let _entries = self.entries.read().unwrap();
+        work()
+    }
+
     pub(crate) fn enable_page_ages(&self) {
         let mut entries = self.entries.write().unwrap();
         if self.page_work.tracking() {
@@ -1123,20 +1120,21 @@ impl BlockIndex {
         }
     }
 
-    pub(crate) fn try_checkpoint_pages<T>(
+    pub(crate) fn checkpoint_pages<T>(
         &self,
         slot: usize,
+        preparation: Preparation<'_>,
         f: impl FnOnce(&BlockKey, PageSet<'_>) -> T,
     ) -> std::io::Result<Option<T>> {
         if self.catalog {
-            let entries = checkpoint_lock(self.entries.try_write())?;
+            let entries = preparation.lock(|| self.entries.try_write(), || self.entries.write())?;
             return Ok(with_catalog_pages(&entries, slot, f));
         }
-        let entries = checkpoint_lock(self.entries.try_read())?;
+        let entries = preparation.lock(|| self.entries.try_read(), || self.entries.read())?;
         let Some((key, entry)) = entries.at(slot) else {
             return Ok(None);
         };
-        legacy_pages(entry, true, true, |rows| f(key, rows))
+        legacy_pages(entry, true, preparation, |rows| f(key, rows))
     }
 
     /// Locate and inspect the next occupied slot under the same directory lock.
@@ -1195,23 +1193,24 @@ impl BlockIndex {
         mut cursor: usize,
         ceiling: usize,
         limit: usize,
+        preparation: Preparation<'_>,
         mut visit: impl FnMut(usize, &BlockKey),
-    ) -> (usize, usize) {
-        let entries = self.entries.read().unwrap();
+    ) -> std::io::Result<(usize, usize)> {
+        let entries = preparation.lock(|| self.entries.try_read(), || self.entries.read())?;
         for visited in 0..limit {
             let Some((slot, _)) = entries
                 .rows
                 .at_or_after(cursor)
                 .filter(|(slot, _)| *slot < ceiling)
             else {
-                return (ceiling, visited);
+                return Ok((ceiling, visited));
             };
             if let Some(id) = paged_key_at(&entries, self.catalog, slot) {
                 visit(slot, id);
             }
             cursor = slot + 1;
         }
-        (cursor, limit)
+        Ok((cursor, limit))
     }
 
     fn entry(&self, id: &BlockId) -> Option<Arc<Entry>> {

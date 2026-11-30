@@ -3690,6 +3690,7 @@ page_tti_hours = 2
 
     #[tokio::test]
     async fn catalog_checkpoint_upgrade_restores_legacy_baseline_and_log_before_compact_rewrite() {
+        use super::super::page_maintenance::{AFTER_ACCESS_FRAME_SYNC, BEFORE_ACCESS_SAMPLE};
         use crate::page_access_shard::{FILE_NAME, LOG_NAME};
 
         const SNAPSHOT: &[u8] = include_bytes!("../page_access_shard/fixtures/legacy-access.shard");
@@ -3756,13 +3757,42 @@ page_tti_hours = 2
             assert_eq!(std::fs::read(&snapshot_path).unwrap(), snapshot);
             // Exercise the same one-shard path as the periodic scheduler.
             let (stop_tx, stop) = tokio::sync::watch::channel(false);
-            for _ in 0..=shard {
+            for _ in 0..shard {
                 worker.checkpoint_periodic(&stop).await;
             }
+            periodic_checkpoint_with_catalog_reader(worker, &BEFORE_ACCESS_SAMPLE, false).await;
             drop(stop_tx);
             let compact = std::fs::read(&snapshot_path).unwrap();
             assert!(compact.starts_with(b"TLNSHR03"));
             assert!(std::fs::read(&log_path).unwrap().starts_with(b"TLNPAL02"));
+            if matching_log {
+                for (age, stage, stop_while_held) in [
+                    (30_000, &BEFORE_ACCESS_SAMPLE, false),
+                    (40_000, &AFTER_ACCESS_FRAME_SYNC, false),
+                    (50_000, &AFTER_ACCESS_FRAME_SYNC, true),
+                ] {
+                    state
+                        .acquire(PageIndex(0))
+                        .unwrap()
+                        .record_access_and_release(Some(age));
+                    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+                    for _ in 1..crate::page_lifecycle::SHARDS {
+                        worker.checkpoint_periodic(&stop).await;
+                    }
+                    periodic_checkpoint_with_catalog_reader(worker, stage, stop_while_held).await;
+                    assert_eq!(state.dirty().is_some(), stop_while_held);
+                    let saved = crate::page_access_shard::load(&shard_dir, shard, 4, age).unwrap();
+                    let records = saved.records.values().next().unwrap();
+                    assert_eq!(records.records[&0], age);
+                    assert_eq!(records.records[&1], 10_000);
+                    drop(stop_tx);
+                }
+                let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+                for _ in 0..crate::page_lifecycle::SHARDS {
+                    worker.checkpoint_periodic(&stop).await;
+                }
+                assert!(state.dirty().is_none());
+            }
             drop(root);
 
             if matching_log {
@@ -3801,7 +3831,7 @@ page_tti_hours = 2
                 assert!(
                     worker
                         .page_lifecycle
-                        .checkpoint_cut(shard, false)
+                        .checkpoint_cut(shard, crate::page_access_shard::Preparation::Wait)
                         .unwrap()
                         .snapshot_required
                 );
@@ -3827,6 +3857,67 @@ page_tti_hours = 2
                 );
             }
         }
+    }
+
+    async fn periodic_checkpoint_with_catalog_reader(
+        worker: &Arc<WorkerRuntime>,
+        stage: &'static std::thread::LocalKey<
+            std::cell::RefCell<Option<super::super::page_maintenance::FrameSyncProbe>>,
+        >,
+        stop_while_held: bool,
+    ) {
+        let (start, entered) = tokio::sync::oneshot::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let index = worker.index.clone();
+        let (ready, locked) = std::sync::mpsc::channel();
+        let (take_lock, requested) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            requested.recv_timeout(Duration::from_secs(2)).unwrap();
+            index.with_directory_reader(|| {
+                ready.send(()).unwrap();
+                let _ = hold.recv_timeout(Duration::from_secs(5));
+            });
+        });
+        // Take the lock at the selected sample or ack boundary. Holding it
+        // earlier could hold up a Catalog operation unrelated to the test.
+        stage.with(|probe| {
+            probe.replace(Some(Box::new(move || {
+                take_lock.send(()).unwrap();
+                locked.recv_timeout(Duration::from_secs(2)).unwrap();
+                start.send(()).unwrap();
+            })));
+        });
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let caller = worker.clone();
+        let mut tick = tokio::spawn(async move { caller.checkpoint_periodic(&stopped).await });
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !tick.is_finished(),
+            "periodic checkpoint skipped a contended lock"
+        );
+        assert_eq!(worker.page_mutations.active_count(), 1);
+        if stop_while_held {
+            stop.send(true).unwrap();
+            tokio::time::timeout(Duration::from_millis(500), &mut tick)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(worker.page_mutations.active_count(), 0);
+            assert!(worker.page_checkpoint.try_lock().is_ok());
+        }
+        release.send(()).unwrap();
+        reader.join().unwrap();
+        if !stop_while_held {
+            tokio::time::timeout(Duration::from_secs(2), tick)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(worker.page_mutations.active_count(), 0);
     }
 
     #[tokio::test]

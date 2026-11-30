@@ -21,7 +21,7 @@ async fn write(
         Writer::open(dir, SIZE, state, full, &Flush::Periodic(None), None, &slots).await?;
     let result = async {
         for &(address, replace, pages) in groups {
-            if replace && !full {
+            if replace {
                 writer.push_tombstone(address, None).await?;
             }
             writer.push_ages(address, pages).await?;
@@ -31,6 +31,124 @@ async fn write(
     .await;
     writer.record_progress(state);
     result
+}
+
+#[tokio::test]
+async fn sealed_snapshot_can_replace_a_previously_sampled_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = JournalState::default();
+    write(
+        dir.path(),
+        &mut state,
+        true,
+        &[
+            (address(1), false, &[(0, 10), (1, 10)]),
+            (address(2), false, &[(0, 15)]),
+            (address(1), true, &[(0, 20)]),
+        ],
+    )
+    .await
+    .unwrap();
+    let saved = load(dir.path(), SHARD, SIZE, 20).unwrap();
+    assert!(!saved.corrupt);
+    assert_eq!(saved.records[&address(1)].records, [(0, 20)].into());
+    assert_eq!(saved.records[&address(2)].records, [(0, 15)].into());
+}
+
+#[test]
+fn full_writer_open_cancels_queued_creation_and_joins_started_creation() {
+    use std::{sync::mpsc, time::Duration};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    for queued in [true, false] {
+        rt.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().to_owned();
+            let slots = Arc::new(Semaphore::new(1));
+            let (stop, stopped) = watch::channel(false);
+            let (ready, entered) = tokio::sync::oneshot::channel();
+            let (release, hold) = mpsc::channel();
+            let pause = move || {
+                ready.send(()).unwrap();
+                hold.recv_timeout(Duration::from_secs(5)).unwrap();
+            };
+            let mut blocker = None;
+            let mut entered = Some(entered);
+            if queued {
+                blocker = Some(tokio::task::spawn_blocking(pause));
+                entered.take().unwrap().await.unwrap();
+            } else {
+                AFTER_TEMP_CREATE.with(|probe| probe.replace(Some(Box::new(pause))));
+            }
+            let writer_slots = slots.clone();
+            let mut open = tokio::spawn(async move {
+                let mut state = JournalState::default();
+                Writer::open(
+                    &dir,
+                    SIZE,
+                    &mut state,
+                    true,
+                    &Flush::Periodic(Some(stopped)),
+                    None,
+                    &writer_slots,
+                )
+                .await
+                .map(|_| ())
+            });
+            if let Some(entered) = entered {
+                tokio::time::timeout(Duration::from_secs(2), entered)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            } else {
+                // The permit is acquired before Writer::open queues its work.
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while slots.available_permits() != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            assert_eq!(slots.available_permits(), 0);
+            assert_eq!(
+                root.path().read_dir().unwrap().count(),
+                usize::from(!queued)
+            );
+
+            stop.send(true).unwrap();
+            let result = if queued {
+                let result = tokio::time::timeout(Duration::from_millis(500), &mut open)
+                    .await
+                    .expect("queued open must stop while the pool is held");
+                assert_eq!(slots.available_permits(), 1);
+                assert_eq!(root.path().read_dir().unwrap().count(), 0);
+                release.send(()).unwrap();
+                blocker.unwrap().await.unwrap();
+                // Drain the blocking queue before checking for late creation.
+                tokio::task::spawn_blocking(|| {}).await.unwrap();
+                result
+            } else {
+                assert!(tokio::time::timeout(Duration::from_millis(30), &mut open)
+                    .await
+                    .is_err());
+                assert_eq!(slots.available_permits(), 0);
+                release.send(()).unwrap();
+                open.await
+            };
+            let error = result.unwrap().unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::Interrupted
+            );
+            assert_eq!(slots.available_permits(), 1);
+            assert_eq!(root.path().read_dir().unwrap().count(), 0);
+        });
+    }
 }
 
 #[tokio::test]

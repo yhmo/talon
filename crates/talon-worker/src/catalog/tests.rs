@@ -1063,7 +1063,12 @@ async fn catalog_page_pins_survive_row_moves_and_ignore_reused_slots() {
     let (_, membership, changed) = lifecycle.checkpoint_start(shard);
     assert!(changed);
     let removals = lifecycle
-        .checkpoint_tombstones(shard, membership, usize::MAX, false)
+        .checkpoint_tombstones(
+            shard,
+            membership,
+            usize::MAX,
+            crate::page_access_shard::Preparation::Wait,
+        )
         .unwrap();
     let &(revision, last) = removals.last().unwrap();
     assert_eq!(revision, membership);
