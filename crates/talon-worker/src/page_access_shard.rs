@@ -1,4 +1,6 @@
 //! Advisory ages, addressed by the catalog's durable block incarnation.
+mod legacy;
+
 use crate::background::BackgroundBudget;
 use crate::block_key::BlockKey;
 use crate::catalog::DiskId;
@@ -6,9 +8,12 @@ use std::{
     fs::File,
     future::Future,
     hash::{DefaultHasher, Hash, Hasher},
-    io::{self, BufReader, Read},
+    io::{self, BufRead, BufReader, Read},
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
 };
 use tokio::{
     io::{AsyncSeekExt, AsyncWriteExt},
@@ -27,6 +32,7 @@ const FRAME_HEADER: usize = 12;
 pub(crate) const GROUP_HEADER: usize = 11;
 pub(crate) const PAGE_BYTES: usize = 12;
 pub(crate) const FRAME_BYTES: usize = 64 << 10;
+pub(crate) const MAX_REMOVAL_BYTES: usize = GROUP_HEADER + 4;
 const MAX_BODY: usize = FRAME_BYTES - FRAME_HEADER;
 const COMPACT_BYTES: u64 = 1 << 20;
 
@@ -80,10 +86,20 @@ impl JournalState {
 #[derive(Clone)]
 pub(crate) enum Flush {
     Periodic(Option<watch::Receiver<bool>>),
-    Shutdown { deadline: Instant, bytes: usize },
+    Shutdown {
+        deadline: Instant,
+        remaining: Arc<AtomicUsize>,
+    },
 }
 
 impl Flush {
+    pub fn shutdown(deadline: Instant, bytes: usize) -> Self {
+        Self::Shutdown {
+            deadline,
+            remaining: Arc::new(AtomicUsize::new(bytes)),
+        }
+    }
+
     pub fn check(&self) -> io::Result<()> {
         let stopped = match self {
             Self::Periodic(stop) => stop.as_ref().is_some_and(|stop| *stop.borrow()),
@@ -98,8 +114,12 @@ impl Flush {
     pub fn byte_limit(&self) -> usize {
         match self {
             Self::Periodic(_) => usize::MAX,
-            Self::Shutdown { bytes, .. } => *bytes,
+            Self::Shutdown { remaining, .. } => remaining.load(Ordering::Relaxed),
         }
+    }
+
+    pub fn nonblocking_preparation(&self) -> bool {
+        !matches!(self, Self::Periodic(None))
     }
 
     pub fn is_shutdown(&self) -> bool {
@@ -122,6 +142,46 @@ impl Flush {
                 .await
                 .map_err(|_| io::ErrorKind::Interrupted.into()),
         }
+    }
+
+    // A caller can discard queued work on stop. Once a mutable closure
+    // claims the work, its owner waits for it to finish.
+    pub async fn blocking<T: Send + 'static>(
+        &self,
+        mutable: bool,
+        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        self.check()?;
+        let claimed = Arc::new(AtomicBool::new(false));
+        let start = claimed.clone();
+        let flush = self.clone();
+        let mut task = tokio::task::spawn_blocking(move || {
+            if start.swap(true, Ordering::AcqRel) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            flush.check()?;
+            work()
+        });
+        match self.wait(&mut task).await {
+            Ok(result) => result?,
+            Err(_) if mutable && claimed.swap(true, Ordering::AcqRel) => task.await?,
+            Err(error) => {
+                task.abort();
+                Err(error)
+            }
+        }
+    }
+
+    fn admit_write(&self, bytes: usize) -> io::Result<()> {
+        self.check()?;
+        if let Self::Shutdown { remaining, .. } = self {
+            remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(bytes)
+                })
+                .map_err(|_| io::ErrorKind::Interrupted)?;
+        }
+        Ok(())
     }
 
     async fn grant(
@@ -181,12 +241,20 @@ fn read_complete(reader: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
     }
 }
 
+fn log_generation(reader: &mut BufReader<File>) -> io::Result<u64> {
+    let mut prefix = [0; 16];
+    if read_complete(reader, &mut prefix)?
+        && (&prefix[..8] == LOG_MAGIC || &prefix[..8] == legacy::LOG)
+    {
+        return Ok(u64::from_le_bytes(prefix[8..].try_into().unwrap()));
+    }
+    Ok(0)
+}
+
 fn next_generation(log: &Path, base: u64) -> io::Result<u64> {
     // The old log can survive a crash after the snapshot rename.
     let log_generation = match open_access(log)? {
-        Some(mut reader) => {
-            read_header(&mut reader, LOG_MAGIC)?.map_or(0, |(generation, _)| generation)
-        }
+        Some(mut reader) => log_generation(&mut reader)?,
         None => 0,
     };
     let previous = if base == 0 { log_generation } else { base };
@@ -201,6 +269,9 @@ fn next_generation(log: &Path, base: u64) -> io::Result<u64> {
 pub(crate) struct Recovery {
     pub journal: JournalState,
     pub corrupt: bool,
+    pub legacy: Option<
+        std::collections::HashMap<talon_core::BlockId, crate::page_access_store::AccessRecovery>,
+    >,
 }
 
 impl Recovery {
@@ -208,6 +279,7 @@ impl Recovery {
         Self {
             journal: JournalState::default(),
             corrupt: true,
+            legacy: None,
         }
     }
 }
@@ -215,15 +287,36 @@ impl Recovery {
 /// Apply frames to the already recovered residency index. A corrupt base is
 /// rejected by the caller. A damaged log keeps its verified prefix and requires
 /// a new cut. OS read errors propagate separately from format errors.
+pub(crate) enum Change<'a> {
+    Merge(&'a [(u32, u64)]),
+    Replace(&'a [(u32, u64)]),
+    DeletePage(u32),
+}
+
 pub(crate) fn recover(
     dir: &Path,
     shard: usize,
     page_size: u32,
-    mut apply: impl FnMut(Address, bool, &[(u32, u64)]),
+    now: u64,
+    mut apply: impl FnMut(Address, Change<'_>),
 ) -> io::Result<Option<Recovery>> {
     let Some(mut snapshot) = open_access(&dir.join(FILE_NAME))? else {
         return Ok(None);
     };
+    if legacy::is_snapshot(snapshot.fill_buf()?) {
+        let recovery = legacy::load(dir, snapshot, shard, page_size, now)?.map_or_else(
+            Recovery::corrupt,
+            |old| Recovery {
+                journal: JournalState {
+                    generation: old.generation,
+                    ..JournalState::default()
+                },
+                corrupt: false,
+                legacy: Some(old.records),
+            },
+        );
+        return Ok(Some(recovery));
+    }
     let Some((generation, size)) = read_header(&mut snapshot, SNAPSHOT_MAGIC)? else {
         return Ok(Some(Recovery::corrupt()));
     };
@@ -242,23 +335,30 @@ pub(crate) fn recover(
         recovered_log_needs_sync: false,
     };
     if let Some(mut log) = open_access(&dir.join(LOG_NAME))? {
-        match read_header(&mut log, LOG_MAGIC)? {
-            Some((id, size)) if id == generation && size == page_size => {
-                match replay(&mut log, shard, false, &mut apply)? {
-                    Some(end) => {
-                        state.log_bytes = end;
-                        state.recovered_log_needs_sync = true;
+        // Snapshot replacement can leave the previous binary's log behind.
+        if log.fill_buf()?.starts_with(legacy::LOG) {
+            let id = log_generation(&mut log)?;
+            state.full = id == 0 || id == generation;
+        } else {
+            match read_header(&mut log, LOG_MAGIC)? {
+                Some((id, size)) if id == generation && size == page_size => {
+                    match replay(&mut log, shard, false, &mut apply)? {
+                        Some(end) => {
+                            state.log_bytes = end;
+                            state.recovered_log_needs_sync = true;
+                        }
+                        None => state.full = true,
                     }
-                    None => state.full = true,
                 }
+                Some((id, _)) if id != generation => {}
+                _ => state.full = true,
             }
-            Some((id, _)) if id != generation => {}
-            _ => state.full = true,
         }
     }
     Ok(Some(Recovery {
         journal: state,
         corrupt: false,
+        legacy: None,
     }))
 }
 
@@ -266,7 +366,7 @@ fn replay(
     reader: &mut impl Read,
     shard: usize,
     snapshot: bool,
-    apply: &mut impl FnMut(Address, bool, &[(u32, u64)]),
+    apply: &mut impl FnMut(Address, Change<'_>),
 ) -> io::Result<Option<u64>> {
     let mut bytes = vec![0; MAX_BODY];
     let mut pages = Vec::new();
@@ -296,30 +396,58 @@ fn replay(
             return Ok((snapshot && !read_complete(reader, &mut frame[..1])?).then_some(end));
         }
         // Validate the entire frame before applying any of its groups.
-        if !groups(&bytes[..len], shard, |_, _, _| {}) {
+        if !groups(&bytes[..len], shard, snapshot, |_, _, _| {}) {
             return Ok(None);
         }
-        groups(&bytes[..len], shard, |address, replace, entries| {
-            pages.clear();
-            pages.extend(entries.chunks_exact(PAGE_BYTES).map(|entry| {
-                (
-                    u32::from_le_bytes(entry[..4].try_into().unwrap()),
-                    u64::from_le_bytes(entry[4..].try_into().unwrap()),
-                )
-            }));
-            apply(address, replace, &pages);
-        });
+        groups(
+            &bytes[..len],
+            shard,
+            snapshot,
+            |address, operation, entries| {
+                if operation == 4 {
+                    apply(
+                        address,
+                        Change::DeletePage(u32::from_le_bytes(entries.try_into().unwrap())),
+                    );
+                    return;
+                }
+                pages.clear();
+                pages.extend(entries.chunks_exact(PAGE_BYTES).map(|entry| {
+                    (
+                        u32::from_le_bytes(entry[..4].try_into().unwrap()),
+                        u64::from_le_bytes(entry[4..].try_into().unwrap()),
+                    )
+                }));
+                apply(
+                    address,
+                    if operation == 1 {
+                        Change::Replace(&pages)
+                    } else {
+                        Change::Merge(&pages)
+                    },
+                );
+            },
+        );
     }
 }
 
-fn groups(mut bytes: &[u8], shard: usize, mut visit: impl FnMut(Address, bool, &[u8])) -> bool {
+fn groups(
+    mut bytes: &[u8],
+    shard: usize,
+    snapshot: bool,
+    mut visit: impl FnMut(Address, u8, &[u8]),
+) -> bool {
     while !bytes.is_empty() {
         if bytes.len() < GROUP_HEADER {
             return false;
         }
         let raw = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let flags = bytes[8];
-        if raw >> 56 != shard as u64 || flags > 3 {
+        let operation = flags & !2;
+        if raw >> 56 != shard as u64
+            || !matches!(operation, 0 | 1 | 4)
+            || (snapshot && operation == 4)
+        {
             return false;
         }
         let address = if flags & 2 != 0 {
@@ -330,13 +458,16 @@ fn groups(mut bytes: &[u8], shard: usize, mut visit: impl FnMut(Address, bool, &
             return false;
         };
         let count = u16::from_le_bytes(bytes[9..11].try_into().unwrap()) as usize;
-        let len = count * PAGE_BYTES;
-        let replace = flags & 1 != 0;
+        let len = if operation == 4 {
+            4
+        } else {
+            count * PAGE_BYTES
+        };
         bytes = &bytes[GROUP_HEADER..];
-        if len > bytes.len() || (count == 0 && !replace) {
+        if len > bytes.len() || (operation == 0 && count == 0) || (operation == 4 && count != 1) {
             return false;
         }
-        visit(address, replace, &bytes[..len]);
+        visit(address, operation, &bytes[..len]);
         bytes = &bytes[len..];
     }
     true
@@ -399,7 +530,7 @@ impl<'a> Writer<'a> {
                 // previous generation's log.
                 mode.wait(sync_dir(dir, "before_log_directory_sync"))
                     .await??;
-                mode.check()?;
+                mode.admit_write(HEADER)?;
                 // Once publication starts, finish the rename and directory sync.
                 let file = publish_log(dir, page_size, generation).await?;
                 start = HEADER as u64;
@@ -463,52 +594,61 @@ impl<'a> Writer<'a> {
         address: Address,
         pages: &[(u32, u64)],
     ) -> anyhow::Result<()> {
-        self.push(address, false, pages).await
+        self.push(address, pages).await
     }
 
-    pub async fn push_tombstone(&mut self, address: Address) -> anyhow::Result<()> {
-        self.push(address, true, &[]).await
-    }
-
-    async fn push(
+    pub async fn push_tombstone(
         &mut self,
         address: Address,
-        mut replace: bool,
-        mut pages: &[(u32, u64)],
+        page: Option<u32>,
     ) -> anyhow::Result<()> {
-        while replace || !pages.is_empty() {
-            let need = GROUP_HEADER + usize::from(!pages.is_empty()) * PAGE_BYTES;
-            if self.body.len() + need > MAX_BODY {
+        let need = if page.is_some() {
+            MAX_REMOVAL_BYTES
+        } else {
+            GROUP_HEADER
+        };
+        if self.body.len() + need > MAX_BODY {
+            self.frame().await?;
+        }
+        if let Some(page) = page {
+            self.group_header(address, 4, 1);
+            self.body.extend_from_slice(&page.to_le_bytes());
+        } else {
+            self.group_header(address, 1, 0);
+        }
+        Ok(())
+    }
+
+    fn group_header(&mut self, address: Address, operation: u8, count: usize) {
+        let (raw, standalone) = match address {
+            Address::Catalog(id) => (id.raw(), false),
+            Address::Standalone(raw) => (raw, true),
+        };
+        self.body.extend_from_slice(&raw.to_le_bytes());
+        self.body.push(operation | (u8::from(standalone) << 1));
+        self.body.extend_from_slice(&(count as u16).to_le_bytes());
+    }
+
+    async fn push(&mut self, address: Address, mut pages: &[(u32, u64)]) -> anyhow::Result<()> {
+        while !pages.is_empty() {
+            if self.body.len() + GROUP_HEADER + PAGE_BYTES > MAX_BODY {
                 self.frame().await?;
             }
             let count = pages
                 .len()
                 .min((MAX_BODY - self.body.len() - GROUP_HEADER) / PAGE_BYTES);
-            let (raw, standalone) = match address {
-                Address::Catalog(id) => (id.raw(), false),
-                Address::Standalone(raw) => (raw, true),
-            };
-            self.body.extend_from_slice(&raw.to_le_bytes());
-            self.body
-                .push(u8::from(replace) | (u8::from(standalone) << 1));
-            self.body.extend_from_slice(&(count as u16).to_le_bytes());
+            self.group_header(address, 0, count);
             for &(page, age) in &pages[..count] {
                 self.body.extend_from_slice(&page.to_le_bytes());
                 self.body.extend_from_slice(&age.to_le_bytes());
             }
-            replace = false;
             pages = &pages[count..];
         }
         Ok(())
     }
 
     pub fn frame_capacity(&self) -> usize {
-        MAX_BODY.min(
-            self.mode
-                .byte_limit()
-                .saturating_sub(self.written())
-                .saturating_sub(FRAME_HEADER),
-        )
+        MAX_BODY.min(self.mode.byte_limit().saturating_sub(FRAME_HEADER))
     }
 
     pub async fn flush_frame(&mut self) -> anyhow::Result<()> {
@@ -529,21 +669,24 @@ impl<'a> Writer<'a> {
 
     async fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
         let new_end = self.end + bytes.len() as u64;
-        let used = new_end - self.start + if self.initialized { HEADER as u64 } else { 0 };
-        if used > self.mode.byte_limit() as u64 {
+        if bytes.len() > self.mode.byte_limit() {
             return Err(io::Error::from(io::ErrorKind::Interrupted).into());
         }
         let _io = self
             .mode
             .grant(self.budget, self.slots, bytes.len())
             .await?;
+        self.mode.admit_write(bytes.len())?;
         let result = async {
             self.file.write_all(bytes).await?;
             // Wait for the write before releasing the grant.
             self.file.flush().await?;
             if self.append {
                 #[cfg(test)]
-                crate::page_access_store::checkpoint_fault("file_sync")?;
+                {
+                    crate::page_access_store::checkpoint_fault("file_sync")?;
+                    crate::page_access_store::checkpoint_fault("append_rollback")?;
+                }
                 self.file.sync_all().await?;
             }
             Ok::<_, anyhow::Error>(())
@@ -553,8 +696,11 @@ impl<'a> Writer<'a> {
             if self.append {
                 // Truncation is part of the same admitted I/O operation.
                 let rollback = async {
+                    #[cfg(test)]
+                    crate::page_access_store::checkpoint_fault("append_rollback")?;
                     self.file.set_len(self.end).await?;
-                    self.file.sync_all().await
+                    self.file.sync_all().await?;
+                    Ok::<_, anyhow::Error>(())
                 }
                 .await;
                 if let Err(error) = rollback {
@@ -582,6 +728,7 @@ impl<'a> Writer<'a> {
             let target = self.dir.join(FILE_NAME);
             tokio::task::spawn_blocking(move || path.persist(target)).await??;
             sync_dir(self.dir, "directory_sync").await?;
+            self.mode.admit_write(HEADER)?;
             publish_log(self.dir, self.page_size, self.generation).await?;
             *state = JournalState {
                 generation: self.generation,
@@ -665,10 +812,20 @@ pub(crate) struct Loaded {
 pub(crate) fn load(dir: &Path, shard: usize, page_size: u32, now: u64) -> Option<Loaded> {
     let mut records =
         std::collections::HashMap::<_, crate::page_access_store::AccessRecovery>::new();
-    let result = recover(dir, shard, page_size, |address, replace, pages| {
-        if replace {
-            records.remove(&address);
-        }
+    let result = recover(dir, shard, page_size, now, |address, change| {
+        let pages = match change {
+            Change::Merge(pages) => pages,
+            Change::Replace(pages) => {
+                records.remove(&address);
+                pages
+            }
+            Change::DeletePage(page) => {
+                if let Some(block) = records.get_mut(&address) {
+                    block.records.remove(&page);
+                }
+                return;
+            }
+        };
         if !pages.is_empty() {
             let block = records.entry(address).or_default();
             for &(page, age) in pages {
@@ -684,6 +841,8 @@ pub(crate) fn load(dir: &Path, shard: usize, page_size: u32, now: u64) -> Option
     .unwrap()?;
     if result.corrupt {
         records.clear();
+    } else if let Some(legacy) = result.legacy {
+        records.extend(legacy.into_iter().map(|(id, ages)| (standalone(&id), ages)));
     }
     Some(Loaded {
         records,

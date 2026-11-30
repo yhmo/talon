@@ -3689,6 +3689,241 @@ page_tti_hours = 2
     }
 
     #[tokio::test]
+    async fn catalog_checkpoint_upgrade_restores_legacy_baseline_and_log_before_compact_rewrite() {
+        use crate::page_access_shard::{FILE_NAME, LOG_NAME};
+
+        const SNAPSHOT: &[u8] = include_bytes!("../page_access_shard/fixtures/legacy-access.shard");
+        const LOG: &[u8] = include_bytes!("../page_access_shard/fixtures/legacy-access.log");
+        for (snapshot, matching_log) in [(SNAPSHOT, true), (&SNAPSHOT[16..], false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = WorkerConfig {
+                page_tti_hours: 1,
+                ..config()
+            };
+            let block = block(16);
+            let shard = crate::page_lifecycle::disk_shard(&block);
+            let root = open(dir.path(), &cfg, Arc::default());
+            let worker = root.default_runtime();
+            for (page, payload) in [(0, b"page"), (1, b"next")] {
+                worker
+                    .commit_fetched_page(&block, PageIndex(page), 16, Bytes::from_static(payload))
+                    .await
+                    .unwrap();
+            }
+            let shard_dir = worker
+                .paged
+                .as_ref()
+                .unwrap()
+                .dir_for(&block)
+                .parent()
+                .unwrap()
+                .to_owned();
+            drop(root);
+
+            let snapshot_path = shard_dir.join(FILE_NAME);
+            let log_path = shard_dir.join(LOG_NAME);
+            std::fs::write(&snapshot_path, snapshot).unwrap();
+            std::fs::write(&log_path, LOG).unwrap();
+            let origin = Arc::new(Origin::default());
+            let root = open(dir.path(), &cfg, origin.clone());
+            let worker = root.default_runtime();
+            let state = worker.page_lifecycle.block(&block);
+            let expected = if matching_log { 20_000 } else { 10_000 };
+            assert_eq!(state.last_access(0), Some(expected));
+            assert_eq!(state.last_access(1), Some(10_000));
+            assert_eq!(
+                state.last_access(2),
+                None,
+                "an age cannot restore payload residency"
+            );
+            assert_eq!(worker.page_gc_metrics.corrupt.get(), 0);
+            assert_eq!(worker.page_gc_metrics.missing.get(), 0);
+            worker.page_clock.set(expected);
+            assert_eq!(
+                worker
+                    .serve_cached(&CachedRangeRequest {
+                        object: block.object.clone(),
+                        version: block.version.clone(),
+                        offset: 0,
+                        len: 4,
+                    })
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"page"
+            );
+            assert_eq!(origin.reads.load(Ordering::SeqCst), 0);
+            assert_eq!(std::fs::read(&snapshot_path).unwrap(), snapshot);
+            // Exercise the same one-shard path as the periodic scheduler.
+            let (stop_tx, stop) = tokio::sync::watch::channel(false);
+            for _ in 0..=shard {
+                worker.checkpoint_periodic(&stop).await;
+            }
+            drop(stop_tx);
+            let compact = std::fs::read(&snapshot_path).unwrap();
+            assert!(compact.starts_with(b"TLNSHR03"));
+            assert!(std::fs::read(&log_path).unwrap().starts_with(b"TLNPAL02"));
+            drop(root);
+
+            if matching_log {
+                // Recover the interval between snapshot rename and log replacement.
+                std::fs::write(&log_path, LOG).unwrap();
+                let root = open(dir.path(), &cfg, Arc::default());
+                let worker = root.default_runtime();
+                let state = worker.page_lifecycle.block(&block);
+                assert_eq!(state.last_access(0), Some(20_000));
+                assert_eq!(state.last_access(1), Some(10_000));
+                state
+                    .acquire(PageIndex(0))
+                    .unwrap()
+                    .record_access_and_release(Some(30_000));
+                assert!(
+                    worker
+                        .checkpoint_pages_on_shutdown(
+                            tokio::time::Instant::now() + Duration::from_secs(1),
+                            1024,
+                        )
+                        .await
+                        > 0
+                );
+                assert_eq!(std::fs::read(&snapshot_path).unwrap(), compact);
+                drop(root);
+
+                let mut torn = std::fs::read(&log_path).unwrap();
+                torn.push(1);
+                std::fs::write(&log_path, torn).unwrap();
+                let root = open(dir.path(), &cfg, Arc::default());
+                let worker = root.default_runtime();
+                assert_eq!(
+                    worker.page_lifecycle.block(&block).last_access(0),
+                    Some(30_000)
+                );
+                assert!(
+                    worker
+                        .page_lifecycle
+                        .checkpoint_cut(shard, false)
+                        .unwrap()
+                        .snapshot_required
+                );
+                drop(root);
+
+                let mut unsealed = compact;
+                unsealed.pop();
+                std::fs::write(&snapshot_path, unsealed).unwrap();
+                let root = open(dir.path(), &cfg, Arc::default());
+                let worker = root.default_runtime();
+                assert_eq!(worker.page_lifecycle.block(&block).last_access(0), None);
+                assert_eq!(worker.page_gc_metrics.corrupt.get(), 2);
+                assert_eq!(
+                    worker
+                        .paged
+                        .as_ref()
+                        .unwrap()
+                        .get_page_bytes(&block, PageIndex(0), 4)
+                        .await
+                        .unwrap()
+                        .as_ref(),
+                    b"page"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn paged_shutdown_checkpoint_allowance_charges_failed_io_across_catalog_namespaces() {
+        use crate::page_access_shard::{Flush, LOG_NAME};
+        use crate::page_access_store::FAIL_CHECKPOINT;
+
+        for (stage, charge, growth) in [
+            ("after_log_rename", 20, 20),
+            ("file_sync", 35, 0),
+            ("append_rollback", 35, 35),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let worker = open(root.path(), &config(), Arc::default());
+            let a = worker.default_runtime().clone();
+            let b = worker
+                .for_namespace(&NamespaceId::named("a"))
+                .await
+                .unwrap();
+            let block = block(16);
+            let shard = crate::page_lifecycle::disk_shard(&block);
+            let log = |r: &WorkerRuntime| {
+                r.paged
+                    .as_ref()
+                    .unwrap()
+                    .dir_for(&block)
+                    .parent()
+                    .unwrap()
+                    .join(LOG_NAME)
+            };
+            for r in [&a, &b] {
+                r.page_clock.set(10_000);
+                r.commit_fetched_page(&block, PageIndex(0), 16, Bytes::from_static(b"page"))
+                    .await
+                    .unwrap();
+                assert_eq!(r.checkpoint_access_times().await.blocks, 1);
+                r.page_lifecycle
+                    .block(&block)
+                    .acquire(PageIndex(0))
+                    .unwrap()
+                    .record_access_and_release(Some(20_000));
+            }
+            let gate = a.page_lifecycle.checkpoint_gate(shard);
+            if stage == "after_log_rename" {
+                std::fs::remove_file(log(&a)).unwrap();
+                gate.lock().await.log_bytes = 0;
+            }
+            let before_a = gate.lock().await.log_bytes;
+            let before_b = std::fs::read(log(&b)).unwrap();
+            let shared_budget = a.background_budget.as_ref().unwrap();
+            assert!(Arc::ptr_eq(
+                shared_budget,
+                b.background_budget.as_ref().unwrap()
+            ));
+            let charged_before = shared_budget.charged_bytes();
+            let durable_before = a.page_gc_metrics.checkpoint_bytes.get();
+            let allowance =
+                Flush::shutdown(tokio::time::Instant::now() + Duration::from_secs(1), 35);
+
+            FAIL_CHECKPOINT.with(|fault| fault.set(Some(stage)));
+            super::super::background::WorkerBackground::flush_paged_access(
+                [a.clone(), b.clone()],
+                &allowance,
+            )
+            .await;
+            FAIL_CHECKPOINT.with(|fault| fault.set(None));
+
+            assert_eq!(allowance.byte_limit(), 35 - charge, "{stage}");
+            assert_eq!(
+                shared_budget.charged_bytes(),
+                charged_before + charge as u64,
+                "{stage}"
+            );
+            assert_eq!(
+                a.page_gc_metrics.checkpoint_bytes.get(),
+                durable_before,
+                "{stage}"
+            );
+            assert_eq!(a.page_gc_metrics.checkpoint_errors.get(), 1, "{stage}");
+            assert_eq!(
+                std::fs::metadata(log(&a)).unwrap().len(),
+                before_a + growth,
+                "{stage}"
+            );
+            let state = gate.lock().await;
+            assert_eq!(state.log_bytes, before_a, "{stage}");
+            assert_eq!(state.full, stage == "append_rollback", "{stage}");
+            drop(state);
+            assert_eq!(std::fs::read(log(&b)).unwrap(), before_b, "{stage}");
+            for r in [&a, &b] {
+                assert!(r.page_lifecycle.block(&block).dirty().is_some(), "{stage}");
+                assert_eq!(r.checkpoint_access_times().await.blocks, 1, "{stage}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn root_level_catalog_is_rejected_without_modifying_old_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join(crate::catalog::DIRECTORY);

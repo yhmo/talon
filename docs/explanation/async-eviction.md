@@ -64,8 +64,9 @@ A zero rate disables that rate limit. MB means 1,000,000 bytes.
   eviction and stale GC. The legacy `page_gc_scan_batch_size` and
   `page_gc_delete_batch_size` settings also apply to both tasks; the
   smaller limit wins. Neither TTI GC nor file cleanup truncates a logical pass
-  at these limits. Ownership cleanup does not use these configuration limits. Checkpoints retain their atomic one-shard transaction, bounded by the
-  existing 64 MiB format limit.
+  at these limits. Ownership cleanup has its own limits. Access log frames of
+  up to 64 KiB are synced independently. A full checkpoint streams a sealed
+  snapshot and atomically replaces the shard baseline.
 - **Disk throughput** meters application data bytes before each checkpoint write
   chunk (at most 64 KiB), using one shared rate clock with no idle burst credit.
   This is local disk read/write budgeting, not network bandwidth or measured
@@ -90,8 +91,11 @@ Fair admission does not preempt a running invocation; a slow filesystem operatio
 low rate can delay other tasks, especially with task concurrency set to one.
 
 The scheduler stops admitting work on shutdown, finishes admitted invocations, drains
-owned mutations, then flushes dirty access metadata with the same disk budget.
-Admission stops as soon as the worker starts draining requests. Maintenance and
+owned mutations, then attempts a final access checkpoint with the same disk
+budget. Queued access sampling can be skipped on stop. Started mutable work and
+admitted writes finish under their owner. Access checkpoints share a one-second
+admission window across namespaces, and paged log writes share a 16 MiB allowance
+for submitted headers and frames, including failed writes. Admission stops as soon as the worker starts draining requests. Maintenance and
 the final checkpoint share the process's 20-second drain deadline with request
 and control handling. If the deadline expires, the process exits while retaining
 the cache-directory lock until termination; restart uses the last valid checkpoint.
@@ -260,10 +264,9 @@ and activity.
 
 ## Clean access checkpoints
 
-Each shard tracks dirty block summaries, including access-only updates and
-structural changes. A clean shard returns before snapshot allocation. The first
-dirty timestamp update per page/checkpoint registers its block; subsequent reads
-only update page atomics. Snapshot preparation consumes summaries before sampling,
-restoring them on failure, and preserves concurrent changes for the next pass.
-Dirty metrics traverse these summaries instead of rescanning every resident page.
-A dirty shard still writes its complete atomic snapshot; the disk format is unchanged.
+Each shard tracks dirty block summaries and pending deletions. A shard with no
+pending work returns before allocating a snapshot. Incremental checkpoints visit
+dirty blocks and can inspect every resident page in each selected block. The
+encoded ages are sparse. Page and block deletions use separate records. Newer
+changes stay pending across publication. Metrics use the summaries and structural
+backlog to measure checkpoint lag.

@@ -290,14 +290,19 @@ impl WorkerBackground {
                 }
             }
         }
-        let mut page_bytes = 16 << 20;
+        let flush = crate::page_access_shard::Flush::shutdown(deadline, 16 << 20);
+        Self::flush_paged_access(namespaces, &flush).await;
+    }
+
+    pub(super) async fn flush_paged_access(
+        namespaces: impl IntoIterator<Item = Arc<WorkerRuntime>>,
+        flush: &crate::page_access_shard::Flush,
+    ) {
         for namespace in namespaces {
-            if page_bytes == 0 || tokio::time::Instant::now() >= deadline {
+            if flush.byte_limit() == 0 || flush.check().is_err() {
                 break;
             }
-            page_bytes -= namespace
-                .checkpoint_pages_on_shutdown(deadline, page_bytes)
-                .await;
+            namespace.flush_shutdown_access(flush).await;
         }
     }
 }
