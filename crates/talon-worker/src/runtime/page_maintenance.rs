@@ -7,6 +7,14 @@ use crate::page_gc::{CheckpointReport, GcReport};
 use crate::page_lifecycle::{
     CheckpointInventory, CheckpointSample, GcCandidate, PageLifecycle, PagedMutation, SHARDS,
 };
+#[cfg(test)]
+type FrameSyncProbe = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static AFTER_ACCESS_FRAME_SYNC: std::cell::RefCell<Option<FrameSyncProbe>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 #[derive(Default)]
 pub(super) struct CheckpointCursor {
@@ -37,6 +45,26 @@ struct CheckpointFrame {
     pages: Vec<(u32, u64)>,
     used: usize,
     blocks: usize,
+}
+
+impl CheckpointFrame {
+    fn acknowledge(
+        self,
+        life: &PageLifecycle,
+        membership: u64,
+        flush: &Flush,
+    ) -> std::io::Result<()> {
+        let shutdown = flush.is_shutdown();
+        for chunk in self.chunks {
+            if shutdown {
+                flush.check()?;
+            }
+            chunk
+                .sample
+                .acknowledge(life, membership, &self.pages[chunk.records], shutdown)?;
+        }
+        Ok(())
+    }
 }
 
 const MIN_PAGE_GROUP: usize = GROUP_HEADER + PAGE_BYTES;
@@ -216,18 +244,34 @@ impl WorkerRuntime {
                 .filter_map(|&slot| Some((self.page_lifecycle.recovery_address(slot)?, slot)))
                 .collect();
             let mut future = 0;
+            let mut invalid = HashMap::<_, HashSet<_>>::new();
             let recovered = page_access_shard::recover(
                 &dir,
                 shard,
                 paged.page_size(),
                 |address, replace, pages| {
                     if let Some(&slot) = addresses.get(&address) {
-                        self.page_lifecycle
-                            .replay_access(slot, replace, pages, now, &mut future);
+                        if replace {
+                            invalid.remove(&slot);
+                        }
+                        self.page_lifecycle.replay_access(
+                            slot,
+                            replace,
+                            pages,
+                            now,
+                            |page, valid| {
+                                if !valid {
+                                    future += 1;
+                                    invalid.entry(slot).or_default().insert(page);
+                                } else if let Some(invalid) = invalid.get_mut(&slot) {
+                                    invalid.remove(&page);
+                                }
+                            },
+                        );
                     }
                 },
             );
-            let mut rewrite = false;
+            let mut rewrite = invalid.values().any(|pages| !pages.is_empty());
             let mut corrupt = false;
             let mut reset = false;
             let legacy = recovered.as_ref().is_ok_and(Option::is_none) && !paged.journaled();
@@ -270,7 +314,6 @@ impl WorkerRuntime {
                 if corrupt {
                     self.page_gc_metrics.corrupt.add(resident);
                 }
-                rewrite |= missing != 0;
                 self.page_gc_metrics.missing.add(missing);
             }
             self.page_gc_metrics.future.add(future);
@@ -1024,6 +1067,9 @@ impl WorkerRuntime {
                         writer.push_tombstone(address).await?;
                     }
                     writer.flush_frame().await?;
+                    if flush.is_shutdown() {
+                        flush.check()?;
+                    }
                     life.acknowledge_tombstones(shard, through, flush.is_shutdown())?;
                 }
             }
@@ -1037,12 +1083,24 @@ impl WorkerRuntime {
                 }
                 let worker = self.clone();
                 let sample_flush = flush.clone();
-                let (next_scan, frame, done) = tokio::task::spawn_blocking(move || {
+                let mut sample = tokio::task::spawn_blocking(move || {
                     let (frame, done) =
                         scan.sample(&worker.page_lifecycle, &sample_flush, capacity)?;
                     Ok::<_, std::io::Error>((scan, frame, done))
-                })
-                .await??;
+                });
+                // Shutdown samples only read ages. A timed-out sample can
+                // exit independently, and an unstarted sample can be aborted.
+                let (next_scan, frame, done) = if flush.is_shutdown() {
+                    match flush.wait(&mut sample).await {
+                        Ok(result) => result??,
+                        Err(error) => {
+                            sample.abort();
+                            return Err(error.into());
+                        }
+                    }
+                } else {
+                    sample.await??
+                };
                 scan = next_scan;
                 for chunk in &frame.chunks {
                     writer
@@ -1052,20 +1110,22 @@ impl WorkerRuntime {
                 blocks += frame.blocks;
                 if !full {
                     writer.flush_frame().await?;
-                    let worker = self.clone();
-                    let nonblocking = flush.is_shutdown();
-                    tokio::task::spawn_blocking(move || {
-                        for chunk in frame.chunks {
-                            chunk.sample.acknowledge(
-                                &worker.page_lifecycle,
-                                cut.membership,
-                                &frame.pages[chunk.records],
-                                nonblocking,
-                            )?;
-                        }
-                        Ok::<_, std::io::Error>(())
-                    })
-                    .await??;
+                    if flush.is_shutdown() {
+                        #[cfg(test)]
+                        AFTER_ACCESS_FRAME_SYNC.with(|probe| {
+                            if let Some(probe) = probe.take() {
+                                probe();
+                            }
+                        });
+                        frame.acknowledge(life, cut.membership, flush)?;
+                    } else {
+                        let life = life.clone();
+                        let flush = flush.clone();
+                        tokio::task::spawn_blocking(move || {
+                            frame.acknowledge(&life, cut.membership, &flush)
+                        })
+                        .await??;
+                    }
                 }
                 if done {
                     break;

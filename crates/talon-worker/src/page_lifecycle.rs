@@ -1706,7 +1706,7 @@ impl PageLifecycle {
         replace: bool,
         pages: &[(u32, u64)],
         now: u64,
-        future: &mut u64,
+        mut observe: impl FnMut(u32, bool),
     ) {
         self.index.with_page_slot(slot, true, |_, rows| {
             if replace {
@@ -1718,7 +1718,7 @@ impl PageLifecycle {
                 if let Some(row) = rows.get(page) {
                     let valid = age <= now;
                     row.restore(valid.then_some(age));
-                    *future += u64::from(!valid);
+                    observe(page, valid);
                 }
             }
         });
