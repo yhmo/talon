@@ -11,8 +11,8 @@ use std::{
     io::{self, BufRead, BufReader, Read},
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        atomic::{AtomicUsize, Ordering},
+        Arc, LockResult, Mutex, TryLockResult,
     },
 };
 use tokio::{
@@ -92,6 +92,42 @@ pub(crate) enum Flush {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Preparation<'a> {
+    Wait,
+    UntilStop(&'a watch::Receiver<bool>),
+    Try,
+}
+
+impl Preparation<'_> {
+    pub fn lock<T>(
+        self,
+        try_lock: impl Fn() -> TryLockResult<T>,
+        lock: impl FnOnce() -> LockResult<T>,
+    ) -> io::Result<T> {
+        match self {
+            Self::Wait => Ok(lock().unwrap()),
+            Self::Try => crate::runtime::uncontended(try_lock())
+                .ok_or_else(|| io::ErrorKind::Interrupted.into()),
+            Self::UntilStop(stop) => loop {
+                if stopped(stop) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if let Some(guard) = crate::runtime::uncontended(try_lock()) {
+                    return Ok(guard);
+                }
+                // std locks have no timed acquisition. Only the blocking
+                // worker waits here, so stop can drain a started preparation.
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            },
+        }
+    }
+}
+
+fn stopped(stop: &watch::Receiver<bool>) -> bool {
+    *stop.borrow() || stop.has_changed().is_err()
+}
+
 impl Flush {
     pub fn shutdown(deadline: Instant, bytes: usize) -> Self {
         Self::Shutdown {
@@ -102,7 +138,7 @@ impl Flush {
 
     pub fn check(&self) -> io::Result<()> {
         let stopped = match self {
-            Self::Periodic(stop) => stop.as_ref().is_some_and(|stop| *stop.borrow()),
+            Self::Periodic(stop) => stop.as_ref().is_some_and(stopped),
             Self::Shutdown { deadline, .. } => Instant::now() >= *deadline,
         };
         if stopped {
@@ -118,8 +154,12 @@ impl Flush {
         }
     }
 
-    pub fn nonblocking_preparation(&self) -> bool {
-        !matches!(self, Self::Periodic(None))
+    pub fn preparation(&self) -> Preparation<'_> {
+        match self {
+            Self::Periodic(None) => Preparation::Wait,
+            Self::Periodic(Some(stop)) => Preparation::UntilStop(stop),
+            Self::Shutdown { .. } => Preparation::Try,
+        }
     }
 
     pub fn is_shutdown(&self) -> bool {
@@ -149,25 +189,33 @@ impl Flush {
     pub async fn blocking<T: Send + 'static>(
         &self,
         mutable: bool,
-        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+        work: impl FnOnce(&Flush) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         self.check()?;
-        let claimed = Arc::new(AtomicBool::new(false));
-        let start = claimed.clone();
+        let pending = Arc::new(Mutex::new(Some(work)));
+        let start = pending.clone();
         let flush = self.clone();
         let mut task = tokio::task::spawn_blocking(move || {
-            if start.swap(true, Ordering::AcqRel) {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
+            let work = start
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or(io::ErrorKind::Interrupted)?;
             flush.check()?;
-            work()
+            work(&flush)
         });
         match self.wait(&mut task).await {
             Ok(result) => result?,
-            Err(_) if mutable && claimed.swap(true, Ordering::AcqRel) => task.await?,
             Err(error) => {
-                task.abort();
-                Err(error)
+                // Drop queued captures now, even if the pool has no free
+                // thread to observe the abort and reclaim the task.
+                let queued = pending.lock().unwrap().take();
+                if mutable && queued.is_none() {
+                    task.await?
+                } else {
+                    task.abort();
+                    Err(error)
+                }
             }
         }
     }
@@ -491,6 +539,15 @@ pub(crate) struct Writer<'a> {
     published: bool,
 }
 
+#[cfg(test)]
+type TempCreateProbe = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_TEMP_CREATE: std::cell::RefCell<Option<TempCreateProbe>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl<'a> Writer<'a> {
     pub async fn open(
         dir: &'a Path,
@@ -513,18 +570,28 @@ impl<'a> Writer<'a> {
             .await?;
         let file = if full {
             let root = dir.to_owned();
-            let (id, file, path) = tokio::task::spawn_blocking(move || {
-                let id = next_generation(&root.join(LOG_NAME), generation)?;
-                let (file, path) = temporary(&root)?;
-                Ok::<_, io::Error>((id, file, path))
-            })
-            .await??;
+            #[cfg(test)]
+            let after_create = AFTER_TEMP_CREATE.with(|probe| probe.take());
+            let (id, file, path) = mode
+                .blocking(true, move |flush| {
+                    let _io = io;
+                    let id = next_generation(&root.join(LOG_NAME), generation)?;
+                    flush.check()?;
+                    let (file, path) = temporary(&root)?;
+                    #[cfg(test)]
+                    if let Some(probe) = after_create {
+                        probe();
+                    }
+                    flush.check()?;
+                    Ok((id, file, path))
+                })
+                .await?;
             generation = id;
             temp = Some(path);
             start = 0;
             tokio::fs::File::from_std(file)
         } else {
-            if initialized {
+            let file = if initialized {
                 // Recovery can observe a snapshot rename before its directory
                 // was synced. Make that snapshot durable before retiring the
                 // previous generation's log.
@@ -561,9 +628,10 @@ impl<'a> Writer<'a> {
                     state.recovered_log_needs_sync = false;
                 }
                 file
-            }
+            };
+            drop(io);
+            file
         };
-        drop(io);
         let mut writer = Self {
             dir,
             file,

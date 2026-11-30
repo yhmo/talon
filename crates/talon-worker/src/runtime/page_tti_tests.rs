@@ -66,8 +66,17 @@ fn runtime(root: &Path, l1: bool, capacity: u64, tti: u64) -> WorkerRuntime {
 }
 
 fn runtime_with_paged_store(root: &Path, l1: bool, capacity: u64) -> WorkerRuntime {
-    let capacity = capacity.div_ceil(16) * disk_unit();
     let paged = PagedBlockStore::open(root.join("paged"), 16).unwrap();
+    runtime_with_open_paged_store(root, paged, l1, capacity)
+}
+
+fn runtime_with_open_paged_store(
+    root: &Path,
+    paged: PagedBlockStore,
+    l1: bool,
+    capacity: u64,
+) -> WorkerRuntime {
+    let capacity = capacity.div_ceil(16) * disk_unit();
     let index = Arc::new(BlockIndex::new());
     for entry in paged.scan_allocated().unwrap() {
         index.commit_stored(entry);
@@ -354,7 +363,10 @@ async fn scheduled_checkpoint_keeps_inventory_across_shard_failures() {
         assert!(
             worker
                 .page_lifecycle
-                .checkpoint_cut(crate::page_lifecycle::disk_shard(block), false)
+                .checkpoint_cut(
+                    crate::page_lifecycle::disk_shard(block),
+                    crate::page_access_shard::Preparation::Wait
+                )
                 .unwrap()
                 .snapshot_required
         );
@@ -652,7 +664,7 @@ async fn checkpoint_failure_retries_and_does_not_recreate_empty_directory() {
     let shard = crate::page_lifecycle::disk_shard(&id());
     assert!(
         r.page_lifecycle
-            .checkpoint_cut(shard, false)
+            .checkpoint_cut(shard, crate::page_access_shard::Preparation::Wait)
             .unwrap()
             .snapshot_required
     );
@@ -2591,6 +2603,75 @@ async fn checkpoint_repeated_same_shard_deletions_keep_snapshot_progress_and_ref
         reopened.page_lifecycle.block(&b).last_access(1),
         Some(40_000)
     );
+}
+
+#[tokio::test]
+async fn snapshot_refill_before_sampling_survives_a_tombstone_only_shutdown() {
+    use super::page_maintenance::{BEFORE_ACCESS_SAMPLE, BEFORE_ACCESS_SNAPSHOT_PUBLISH};
+    use crate::page_access_store::FAIL_CHECKPOINT;
+
+    for fail_rename in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let r = runtime(root.path(), false, 0, 1000);
+        let block = id();
+        let shard = crate::page_lifecycle::disk_shard(&block);
+        r.page_clock.set(10_000);
+        r.serve_range(&request(0, 48)).await.unwrap();
+        assert!(r.checkpoint_access_times().await.bytes > 0);
+
+        let refill = |page, age| {
+            let index = r.index.clone();
+            let paged = r.paged.as_ref().unwrap().clone();
+            let block = block.clone();
+            let state = r.page_lifecycle.block(&block);
+            Box::new(move || {
+                let page = PageIndex(page);
+                paged.evict_page(&block, page).unwrap();
+                assert!(index.clear_page(&block, page));
+                paged
+                    .put_page(&block, page, Bytes::from_static(&[7; 16]))
+                    .unwrap();
+                state.register_fixture(page, Some(age), age, true);
+            })
+        };
+        r.page_lifecycle.begin_checkpoint_snapshot(shard);
+        BEFORE_ACCESS_SAMPLE.with(|probe| probe.replace(Some(refill(0, 20_000))));
+        BEFORE_ACCESS_SNAPSHOT_PUBLISH.with(|probe| probe.replace(Some(refill(1, 30_000))));
+        if fail_rename {
+            FAIL_CHECKPOINT.with(|fault| fault.set(Some("rename")));
+        }
+        let saved = r.checkpoint_access_times().await;
+        FAIL_CHECKPOINT.with(|fault| fault.set(None));
+        assert_eq!(saved.failures, usize::from(fail_rename));
+
+        let recovered_ages = || {
+            // Reopen the persisted paged files with a fresh index and a
+            // separate, empty whole-block catalog.
+            let whole = tempfile::tempdir().unwrap();
+            let paged = PagedBlockStore::open(root.path().join("paged"), 16).unwrap();
+            let reopened = runtime_with_open_paged_store(whole.path(), paged, false, 0)
+                .with_page_gc(PageGcConfig::default())
+                .unwrap();
+            let state = reopened.page_lifecycle.block(&block);
+            std::array::from_fn::<_, 3, _>(|page| state.last_access(page as u32))
+        };
+        let pending = || r.page_lifecycle.checkpoint_backlog().pending_deletions;
+        if fail_rename {
+            assert_eq!(pending(), 2);
+            assert_eq!(recovered_ages(), [Some(10_000); 3]);
+            assert!(r.checkpoint_access_times().await.bytes > 0);
+            assert_eq!(pending(), 0);
+            assert_eq!(recovered_ages(), [Some(20_000), Some(30_000), Some(10_000)]);
+            continue;
+        }
+        assert_eq!(recovered_ages(), [Some(20_000), Some(10_000), Some(10_000)]);
+        let deadline = || tokio::time::Instant::now() + Duration::from_secs(1);
+        assert_eq!(r.checkpoint_pages_on_shutdown(deadline(), 27).await, 27);
+        assert_eq!(recovered_ages(), [Some(20_000), None, Some(10_000)]);
+        assert_eq!(pending(), 0);
+        assert!(r.checkpoint_pages_on_shutdown(deadline(), 1024).await > 0);
+        assert_eq!(recovered_ages(), [Some(20_000), Some(30_000), Some(10_000)]);
+    }
 }
 
 #[tokio::test]

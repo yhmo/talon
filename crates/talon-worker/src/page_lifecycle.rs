@@ -1,8 +1,7 @@
 //! Page residency and idle age. Disk operations never run under these locks.
 use crate::block_key::BlockKey;
 use crate::catalog::{DiskId, Geometry};
-use crate::index::checkpoint_lock;
-use crate::page_access_shard::{Address, Change, JournalState};
+use crate::page_access_shard::{Address, Change, Flush, JournalState, Preparation};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -1017,6 +1016,8 @@ pub(crate) struct Removal {
     pub address: Address,
     pub page: Option<u32>,
     since: Instant,
+    previous_for_address: u64,
+    covered_by_snapshot: bool,
 }
 
 #[derive(Default)]
@@ -1090,15 +1091,20 @@ impl CheckpointShard {
             self.removed.clear();
             self.latest_removal.clear();
         } else {
+            let previous_for_address = self
+                .latest_removal
+                .insert(address, self.membership)
+                .unwrap_or(0);
             self.removed.insert(
                 self.membership,
                 Removal {
                     address,
                     page,
                     since,
+                    previous_for_address,
+                    covered_by_snapshot: false,
                 },
             );
-            self.latest_removal.insert(address, self.membership);
         }
     }
 
@@ -1117,6 +1123,22 @@ impl CheckpointShard {
             .is_some_and(|&revision| revision > membership)
     }
 
+    fn for_snapshot_removal(
+        &mut self,
+        address: Address,
+        membership: u64,
+        mut visit: impl FnMut(&mut Removal),
+    ) {
+        let mut revision = self.latest_removal.get(&address).copied().unwrap_or(0);
+        // Prefix retirement can leave a link to an older removed record.
+        // Snapshot sampling only follows links newer than its own cut.
+        while revision > membership {
+            let removal = self.removed.get_mut(&revision).unwrap();
+            revision = removal.previous_for_address;
+            visit(removal);
+        }
+    }
+
     fn retire_removals(&mut self, through: u64) {
         while self
             .removed
@@ -1130,6 +1152,24 @@ impl CheckpointShard {
         }
         if self.removed.is_empty() {
             self.latest_removal = HashMap::new();
+        }
+    }
+
+    fn retire_snapshot_removals(&mut self, membership: u64) {
+        // A retry's cut already includes every removal marked by the
+        // previous attempt. Only this attempt can mark newer removals.
+        self.retire_removals(membership);
+        let before = self.removed.len();
+        self.removed
+            .retain(|_, removal| !removal.covered_by_snapshot);
+        if self.removed.len() != before {
+            self.latest_removal = HashMap::new();
+            for (&revision, removal) in &mut self.removed {
+                removal.previous_for_address = self
+                    .latest_removal
+                    .insert(removal.address, revision)
+                    .unwrap_or(0);
+            }
         }
     }
 
@@ -1700,38 +1740,30 @@ impl PageLifecycle {
     pub fn checkpoint_cut(
         &self,
         shard: usize,
-        nonblocking: bool,
+        preparation: Preparation<'_>,
     ) -> std::io::Result<CheckpointCut> {
-        let capture = |ceiling| Ok(self.checkpoint_state(shard, nonblocking)?.cut(ceiling));
-        if nonblocking {
-            self.index.try_with_slot_ceiling(capture)?
-        } else {
-            self.index.with_slot_ceiling(capture)
-        }
+        let capture = |ceiling| Ok(self.checkpoint_state(shard, preparation)?.cut(ceiling));
+        self.index.checkpoint_slot_ceiling(preparation, capture)?
     }
 
     fn checkpoint_state(
         &self,
         shard: usize,
-        nonblocking: bool,
+        preparation: Preparation<'_>,
     ) -> std::io::Result<std::sync::MutexGuard<'_, CheckpointShard>> {
         let work = self.index.page_work.shard(shard);
-        if nonblocking {
-            checkpoint_lock(work.try_lock())
-        } else {
-            Ok(work.lock().unwrap())
-        }
+        preparation.lock(|| work.try_lock(), || work.lock())
     }
 
     #[cfg(test)]
     pub fn with_checkpoint_state_locked(&self, shard: usize, work: impl FnOnce()) {
-        let _guard = self.checkpoint_state(shard, false).unwrap();
+        let _guard = self.checkpoint_state(shard, Preparation::Wait).unwrap();
         work();
     }
 
     #[cfg(test)]
     pub fn checkpoint_start(&self, shard: usize) -> (usize, u64, bool) {
-        let cut = self.checkpoint_cut(shard, false).unwrap();
+        let cut = self.checkpoint_cut(shard, Preparation::Wait).unwrap();
         (cut.ceiling, cut.membership, cut.dirty)
     }
 
@@ -1739,12 +1771,15 @@ impl PageLifecycle {
     /// not rescan the directory 256 times or retain a second set of block keys.
     pub fn recovery_slots(&self) -> [Vec<usize>; SHARDS] {
         let mut shards = std::array::from_fn(|_| Vec::new());
-        self.index.visit_paged_slots(
-            0,
-            self.index.policy_scan_ceiling(),
-            usize::MAX,
-            |slot, id| shards[disk_shard_key(id)].push(slot),
-        );
+        self.index
+            .visit_paged_slots(
+                0,
+                self.index.policy_scan_ceiling(),
+                usize::MAX,
+                Preparation::Wait,
+                |slot, id| shards[disk_shard_key(id)].push(slot),
+            )
+            .unwrap();
         shards
     }
 
@@ -1815,9 +1850,9 @@ impl PageLifecycle {
         shard: usize,
         cursor: &mut usize,
         ceiling: usize,
-        nonblocking: bool,
+        preparation: Preparation<'_>,
     ) -> std::io::Result<Vec<usize>> {
-        let work = self.checkpoint_state(shard, nonblocking)?;
+        let work = self.checkpoint_state(shard, preparation)?;
         let mut slots = Vec::new();
         while slots.len() < 64 {
             let Some(slot) = work.next_dirty(*cursor, ceiling) else {
@@ -1833,15 +1868,12 @@ impl PageLifecycle {
     fn checkpoint_pages<T>(
         &self,
         slot: usize,
-        nonblocking: bool,
+        preparation: Preparation<'_>,
         f: impl FnOnce(&BlockKey, PageSet<'_>) -> std::io::Result<T>,
     ) -> std::io::Result<Option<T>> {
-        let result = if nonblocking {
-            self.index.try_checkpoint_pages(slot, f)?
-        } else {
-            self.index.with_page_slot(slot, true, f)
-        };
-        result.transpose()
+        self.index
+            .checkpoint_pages(slot, preparation, f)?
+            .transpose()
     }
 
     pub fn start_checkpoint_sample(
@@ -1850,15 +1882,15 @@ impl PageLifecycle {
         slot: usize,
         full: bool,
         membership: u64,
-        nonblocking: bool,
+        preparation: Preparation<'_>,
         max_pages: usize,
     ) -> std::io::Result<Option<(CheckpointSample, CheckpointBatch)>> {
-        self.checkpoint_pages(slot, nonblocking, |id, rows| {
+        self.checkpoint_pages(slot, preparation, |id, rows| {
             if disk_shard_key(id) != shard {
                 return Ok(None);
             }
             let address = Address::of(rows.disk_id(), id);
-            let work = self.checkpoint_state(shard, nonblocking)?;
+            let work = self.checkpoint_state(shard, preparation)?;
             let version = work.get(slot).map(|group| group.version);
             if !full && version.is_none() {
                 return Ok(None);
@@ -1883,9 +1915,9 @@ impl PageLifecycle {
         shard: usize,
         membership: u64,
         max_groups: usize,
-        nonblocking: bool,
+        preparation: Preparation<'_>,
     ) -> std::io::Result<Vec<(u64, Removal)>> {
-        let work = self.checkpoint_state(shard, nonblocking)?;
+        let work = self.checkpoint_state(shard, preparation)?;
         Ok(work
             .removed
             .range(..=membership)
@@ -1898,9 +1930,9 @@ impl PageLifecycle {
         &self,
         shard: usize,
         through: u64,
-        nonblocking: bool,
+        preparation: Preparation<'_>,
     ) -> std::io::Result<()> {
-        self.checkpoint_state(shard, nonblocking)?
+        self.checkpoint_state(shard, preparation)?
             .retire_removals(through);
         Ok(())
     }
@@ -1923,22 +1955,23 @@ impl PageLifecycle {
     pub fn start_checkpoint_snapshot(
         &self,
         shard: usize,
-        nonblocking: bool,
+        preparation: Preparation<'_>,
     ) -> std::io::Result<CheckpointCut> {
         let capture = |ceiling| {
-            let mut work = self.checkpoint_state(shard, nonblocking)?;
+            let mut work = self.checkpoint_state(shard, preparation)?;
             work.require_repair();
             Ok(work.cut(ceiling))
         };
-        if nonblocking {
-            self.index.try_with_slot_ceiling(capture)?
-        } else {
-            self.index.with_slot_ceiling(capture)
-        }
+        self.index.checkpoint_slot_ceiling(preparation, capture)?
     }
 
-    pub fn verify_snapshot_cut(&self, shard: usize, membership: u64) -> std::io::Result<()> {
-        let work = self.checkpoint_state(shard, false)?;
+    pub fn verify_snapshot_cut(
+        &self,
+        shard: usize,
+        membership: u64,
+        preparation: Preparation<'_>,
+    ) -> std::io::Result<()> {
+        let work = self.checkpoint_state(shard, preparation)?;
         if work
             .repair
             .is_some_and(|(revision, _)| revision > membership)
@@ -1948,24 +1981,38 @@ impl PageLifecycle {
         Ok(())
     }
 
-    pub fn finish_checkpoint_snapshot(&self, shard: usize, cut: CheckpointCut) {
-        let mut work = self.index.page_work.shard(shard).lock().unwrap();
+    pub fn finish_checkpoint_snapshot(
+        &self,
+        shard: usize,
+        cut: CheckpointCut,
+        preparation: Preparation<'_>,
+    ) -> std::io::Result<()> {
+        let mut work = self.checkpoint_state(shard, preparation)?;
         if work
             .repair
             .is_some_and(|(revision, _)| revision <= cut.membership)
         {
             work.repair = None;
         }
-        work.retire_removals(cut.membership);
+        work.retire_snapshot_removals(cut.membership);
         // Retire the covered summary in place. A group with a newer mark can
         // conservatively be revisited by the next delta.
         work.dirty.retain(|_, group| group.version > cut.version);
         if work.dirty.is_empty() {
             work.dirty.clear();
         }
+        Ok(())
     }
 
+    #[cfg(test)]
     pub fn checkpoint_backlog(&self) -> CheckpointBacklog {
+        self.checkpoint_backlog_with(Preparation::Wait).unwrap()
+    }
+
+    pub fn checkpoint_backlog_with(
+        &self,
+        preparation: Preparation<'_>,
+    ) -> std::io::Result<CheckpointBacklog> {
         let mut backlog = CheckpointBacklog::default();
         for shard in self
             .index
@@ -1975,7 +2022,7 @@ impl PageLifecycle {
             .into_iter()
             .flat_map(|shards| shards.iter())
         {
-            let shard = shard.lock().unwrap();
+            let shard = preparation.lock(|| shard.try_lock(), || shard.lock())?;
             for dirty in shard.dirty.values() {
                 backlog.dirty_blocks += dirty.slots.count_ones() as usize;
                 backlog.oldest_dirty = Some(
@@ -2000,7 +2047,7 @@ impl PageLifecycle {
                 );
             }
         }
-        backlog
+        Ok(backlog)
     }
 
     #[cfg(test)]
@@ -2037,29 +2084,36 @@ pub(crate) struct CheckpointInventory(Box<[Vec<u32>; SHARDS]>);
 impl CheckpointInventory {
     #[cfg(test)]
     pub fn gather(life: &PageLifecycle, first_shard: usize, remaining: usize) -> Self {
-        Self::gather_interruptible(life, first_shard, remaining, || Ok(())).unwrap()
+        Self::gather_interruptible(life, first_shard, remaining, &Flush::Periodic(None)).unwrap()
     }
 
     pub fn gather_interruptible(
         life: &PageLifecycle,
         first_shard: usize,
         remaining: usize,
-        mut check: impl FnMut() -> std::io::Result<()>,
+        flush: &Flush,
     ) -> std::io::Result<Self> {
         let mut groups = Box::new(std::array::from_fn(|_| Vec::new()));
-        let ceiling = life.index.policy_scan_ceiling();
+        let preparation = flush.preparation();
+        let ceiling = life
+            .index
+            .checkpoint_slot_ceiling(preparation, std::convert::identity)?;
         let mut cursor = 0;
         while cursor < ceiling {
-            check()?;
-            let (next, _visited) =
-                life.index
-                    .visit_paged_slots(cursor, ceiling, CHECKPOINT_BATCH, |slot, id| {
-                        let shard = disk_shard_key(id);
-                        if (shard + SHARDS - first_shard) % SHARDS < remaining {
-                            groups[shard]
-                                .push(u32::try_from(slot).expect("directory slot fits in u32"));
-                        }
-                    });
+            flush.check()?;
+            let (next, _visited) = life.index.visit_paged_slots(
+                cursor,
+                ceiling,
+                CHECKPOINT_BATCH,
+                preparation,
+                |slot, id| {
+                    let shard = disk_shard_key(id);
+                    if (shard + SHARDS - first_shard) % SHARDS < remaining {
+                        groups[shard]
+                            .push(u32::try_from(slot).expect("directory slot fits in u32"));
+                    }
+                },
+            )?;
             cursor = next;
             #[cfg(test)]
             life.count_inventory_batch(_visited);
@@ -2075,6 +2129,7 @@ impl CheckpointInventory {
 pub(crate) struct CheckpointBatch {
     records: [(u32, u64); CHECKPOINT_BATCH],
     len: usize,
+    pub replace: bool,
 }
 
 impl CheckpointBatch {
@@ -2108,8 +2163,7 @@ impl CheckpointSample {
         max_pages: usize,
     ) -> Option<CheckpointBatch> {
         let removed = work.removed_after(self.address, membership);
-        // Later deletions fence just this address. If compaction samples a
-        // refill, keep its ages pending for the delta following the deletion.
+        // Deltas must write later deletions before sampling this address again.
         if !full && (work.repair.is_some() || removed) {
             return None;
         }
@@ -2118,11 +2172,25 @@ impl CheckpointSample {
                 work.mark(self.slot, oldest);
             }
         }
-        drop(work);
         let mut batch = CheckpointBatch {
             records: [(0, 0); CHECKPOINT_BATCH],
             len: 0,
+            replace: false,
         };
+        let mut work = (full && removed).then_some(work);
+        if let Some(work) = &mut work {
+            work.for_snapshot_removal(self.address, membership, |removal| {
+                if removal.page.is_none() && !removal.covered_by_snapshot {
+                    // An earlier batch may have emitted pages of the retired
+                    // incarnation. Clear them before sampling the refill.
+                    removal.covered_by_snapshot = true;
+                    batch.replace = true;
+                }
+            });
+            if batch.replace {
+                self.next_page = Some(0);
+            }
+        }
         let mut pages = rows.iter_from(self.next_page.expect("unfinished sample"));
         for (page, row) in pages.by_ref().take(CHECKPOINT_BATCH) {
             let dirty = row.state.load(Ordering::Relaxed) & DIRTY != 0;
@@ -2142,6 +2210,18 @@ impl CheckpointSample {
             }
         }
         self.next_page = pages.next().map(|(page, _)| page);
+        if let Some(mut work) = work {
+            work.for_snapshot_removal(self.address, membership, |removal| {
+                if let Some(page) = removal.page {
+                    // This emitted age supersedes earlier deletes of the
+                    // same page. A later deletion enters the queue unmarked.
+                    removal.covered_by_snapshot |= batch
+                        .records()
+                        .binary_search_by_key(&page, |&(page, _)| page)
+                        .is_ok();
+                }
+            });
+        }
         Some(batch)
     }
 
@@ -2150,14 +2230,14 @@ impl CheckpointSample {
         life: &PageLifecycle,
         full: bool,
         membership: u64,
-        nonblocking: bool,
+        preparation: Preparation<'_>,
         max_pages: usize,
     ) -> std::io::Result<Option<CheckpointBatch>> {
-        life.checkpoint_pages(self.slot, nonblocking, |id, rows| {
+        life.checkpoint_pages(self.slot, preparation, |id, rows| {
             if id != &self.block || !self.incarnation.matches(&rows) {
                 return Ok(None);
             }
-            let work = life.checkpoint_state(disk_shard_key(id), nonblocking)?;
+            let work = life.checkpoint_state(disk_shard_key(id), preparation)?;
             Ok(self.read(&rows, work, full, membership, max_pages))
         })
         .map(Option::flatten)
@@ -2168,13 +2248,13 @@ impl CheckpointSample {
         life: &PageLifecycle,
         membership: u64,
         records: &[(u32, u64)],
-        nonblocking: bool,
+        preparation: Preparation<'_>,
     ) -> std::io::Result<()> {
-        life.checkpoint_pages(self.slot, nonblocking, |id, rows| {
+        life.checkpoint_pages(self.slot, preparation, |id, rows| {
             if id != &self.block || !self.incarnation.matches(&rows) {
                 return Ok(());
             }
-            let mut work = life.checkpoint_state(disk_shard_key(id), nonblocking)?;
+            let mut work = life.checkpoint_state(disk_shard_key(id), preparation)?;
             if work.repair.is_some() || work.removed_after(self.address, membership) {
                 return Ok(());
             }
@@ -2298,14 +2378,21 @@ mod tests {
         let shard = disk_shard(id);
         let slot = life.recovery_slots()[shard][0];
         let (mut sample, mut batch) = life
-            .start_checkpoint_sample(shard, slot, full, membership, false, CHECKPOINT_BATCH)
+            .start_checkpoint_sample(
+                shard,
+                slot,
+                full,
+                membership,
+                Preparation::Wait,
+                CHECKPOINT_BATCH,
+            )
             .unwrap()
             .unwrap();
         let mut batches = Vec::new();
         while sample.has_more() {
             batches.push((sample.clone(), batch));
             batch = sample
-                .read_next(life, full, membership, false, CHECKPOINT_BATCH)
+                .read_next(life, full, membership, Preparation::Wait, CHECKPOINT_BATCH)
                 .unwrap()
                 .unwrap();
         }
@@ -2322,7 +2409,7 @@ mod tests {
         for (sample, batch) in batches {
             records.extend_from_slice(batch.records());
             sample
-                .acknowledge(life, membership, batch.records(), false)
+                .acknowledge(life, membership, batch.records(), Preparation::Wait)
                 .unwrap();
         }
         records
@@ -2330,10 +2417,11 @@ mod tests {
 
     fn sample_base(life: &PageLifecycle, id: &BlockId) {
         let shard = disk_shard(id);
-        let cut = life.checkpoint_cut(shard, false).unwrap();
+        let cut = life.checkpoint_cut(shard, Preparation::Wait).unwrap();
         life.begin_checkpoint_snapshot(shard);
         sample(life, id, cut.membership, true);
-        life.finish_checkpoint_snapshot(shard, cut);
+        life.finish_checkpoint_snapshot(shard, cut, Preparation::Wait)
+            .unwrap();
     }
 
     #[test]
@@ -2456,7 +2544,7 @@ mod tests {
             let slot = if full {
                 CheckpointInventory::gather(&life, shard, 1).take_shard(shard)[0] as usize
             } else {
-                life.checkpoint_dirty_slots(shard, &mut 0, ceiling, false)
+                life.checkpoint_dirty_slots(shard, &mut 0, ceiling, Preparation::Wait)
                     .unwrap()[0]
             };
             block
@@ -2464,12 +2552,19 @@ mod tests {
                 .unwrap()
                 .record_access_and_release(Some(101));
             let (sample, batch) = life
-                .start_checkpoint_sample(shard, slot, full, membership, false, CHECKPOINT_BATCH)
+                .start_checkpoint_sample(
+                    shard,
+                    slot,
+                    full,
+                    membership,
+                    Preparation::Wait,
+                    CHECKPOINT_BATCH,
+                )
                 .unwrap()
                 .unwrap();
             assert_eq!(batch.records(), &[(0, 101)]);
             sample
-                .acknowledge(&life, membership, batch.records(), false)
+                .acknowledge(&life, membership, batch.records(), Preparation::Wait)
                 .unwrap();
             assert_eq!(life.dirty_summary(), (0, None));
         }
@@ -2550,10 +2645,17 @@ mod tests {
             .record_access_and_release(Some(10));
         let (ceiling, membership, _) = life.checkpoint_start(shard);
         let slot = life
-            .checkpoint_dirty_slots(shard, &mut 0, ceiling, false)
+            .checkpoint_dirty_slots(shard, &mut 0, ceiling, Preparation::Wait)
             .unwrap()[0];
         let (mut cursor, first) = life
-            .start_checkpoint_sample(shard, slot, false, membership, false, CHECKPOINT_BATCH)
+            .start_checkpoint_sample(
+                shard,
+                slot,
+                false,
+                membership,
+                Preparation::Wait,
+                CHECKPOINT_BATCH,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(first.records(), &[(0, 10)]);
@@ -2576,17 +2678,23 @@ mod tests {
                 .unwrap();
         });
         cursor
-            .acknowledge(&life, membership, first.records(), false)
+            .acknowledge(&life, membership, first.records(), Preparation::Wait)
             .unwrap();
         let mut records = Vec::new();
         let mut boundaries = 0;
         while cursor.has_more() {
             let batch = cursor
-                .read_next(&life, false, membership, false, CHECKPOINT_BATCH)
+                .read_next(
+                    &life,
+                    false,
+                    membership,
+                    Preparation::Wait,
+                    CHECKPOINT_BATCH,
+                )
                 .unwrap()
                 .unwrap();
             cursor
-                .acknowledge(&life, membership, batch.records(), false)
+                .acknowledge(&life, membership, batch.records(), Preparation::Wait)
                 .unwrap();
             records.extend_from_slice(batch.records());
             boundaries += 1;
@@ -2609,30 +2717,45 @@ mod tests {
         }
         let (ceiling, membership, _) = life.checkpoint_start(shard);
         let slot = life
-            .checkpoint_dirty_slots(shard, &mut 0, ceiling, false)
+            .checkpoint_dirty_slots(shard, &mut 0, ceiling, Preparation::Wait)
             .unwrap()[0];
         let (mut cursor, first) = life
-            .start_checkpoint_sample(shard, slot, false, membership, false, CHECKPOINT_BATCH)
+            .start_checkpoint_sample(
+                shard,
+                slot,
+                false,
+                membership,
+                Preparation::Wait,
+                CHECKPOINT_BATCH,
+            )
             .unwrap()
             .unwrap();
         life.index.remove(&id).unwrap();
         block.register_fixture(last, Some(30), 30, true);
         assert!(cursor
-            .read_next(&life, false, membership, false, CHECKPOINT_BATCH)
+            .read_next(
+                &life,
+                false,
+                membership,
+                Preparation::Wait,
+                CHECKPOINT_BATCH
+            )
             .unwrap()
             .is_none());
         cursor
-            .acknowledge(&life, membership, first.records(), false)
+            .acknowledge(&life, membership, first.records(), Preparation::Wait)
             .unwrap();
 
         // The reincarnated address cannot be sampled through the old cut.
         assert!(life
-            .start_checkpoint_sample(shard, slot, false, membership, false, 1)
+            .start_checkpoint_sample(shard, slot, false, membership, Preparation::Wait, 1)
             .unwrap()
             .is_none());
         let (_, next, dirty) = life.checkpoint_start(shard);
         assert!(dirty);
-        let removed = life.checkpoint_tombstones(shard, next, 1, false).unwrap();
+        let removed = life
+            .checkpoint_tombstones(shard, next, 1, Preparation::Wait)
+            .unwrap();
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].0, next);
         assert_eq!(
@@ -2640,7 +2763,8 @@ mod tests {
             crate::page_access_shard::standalone(&id)
         );
         assert_eq!(removed[0].1.page, None);
-        life.acknowledge_tombstones(shard, next, false).unwrap();
+        life.acknowledge_tombstones(shard, next, Preparation::Wait)
+            .unwrap();
         let replacement = sample(&life, &id, next, false);
         assert_eq!(acknowledge(&life, next, replacement), vec![(last.0, 30)]);
         assert!(!life.checkpoint_start(shard).2);
@@ -2719,7 +2843,7 @@ mod tests {
         let block = life.block(&id);
         let page = PageIndex(0);
         block.register_fixture(page, Some(10), 10, true);
-        let old = life.checkpoint_cut(shard, false).unwrap();
+        let old = life.checkpoint_cut(shard, Preparation::Wait).unwrap();
         life.begin_checkpoint_snapshot(shard);
         sample(&life, &id, old.membership, true);
         assert_eq!(life.dirty_summary(), (1, Some(10)));
@@ -2735,23 +2859,31 @@ mod tests {
                 & DIRTY,
             0
         );
-        assert!(life.checkpoint_cut(shard, false).unwrap().snapshot_required);
+        assert!(
+            life.checkpoint_cut(shard, Preparation::Wait)
+                .unwrap()
+                .snapshot_required
+        );
 
         life.index.remove(&id);
         block.register_fixture(page, Some(30), 30, true);
-        assert!(life.verify_snapshot_cut(shard, old.membership).is_ok());
+        assert!(life
+            .verify_snapshot_cut(shard, old.membership, Preparation::Wait)
+            .is_ok());
         // A detach after the cut survives publication as a scoped record.
-        life.finish_checkpoint_snapshot(shard, old);
-        let current = life.checkpoint_cut(shard, false).unwrap();
+        life.finish_checkpoint_snapshot(shard, old, Preparation::Wait)
+            .unwrap();
+        let current = life.checkpoint_cut(shard, Preparation::Wait).unwrap();
         assert!(!current.snapshot_required);
         assert_eq!(life.checkpoint_backlog().pending_deletions, 1);
         assert!(life
-            .start_checkpoint_sample(shard, 0, false, old.membership, false, 1)
+            .start_checkpoint_sample(shard, 0, false, old.membership, Preparation::Wait, 1)
             .unwrap()
             .is_none());
         let retry = sample(&life, &id, current.membership, true);
         assert_eq!(retry[0].1.records(), &[(0, 30)]);
-        life.finish_checkpoint_snapshot(shard, current);
+        life.finish_checkpoint_snapshot(shard, current, Preparation::Wait)
+            .unwrap();
         assert!(!life.checkpoint_start(shard).2);
     }
 
@@ -2766,21 +2898,22 @@ mod tests {
             block.register_fixture(page, None, 1, false);
             life.index.remove(&id);
         }
-        let cut = life.checkpoint_cut(shard, false).unwrap();
+        let cut = life.checkpoint_cut(shard, Preparation::Wait).unwrap();
         assert!(cut.snapshot_required);
         let removed = life
-            .checkpoint_tombstones(shard, cut.membership, usize::MAX, false)
+            .checkpoint_tombstones(shard, cut.membership, usize::MAX, Preparation::Wait)
             .unwrap();
         assert_eq!(removed.len(), 9000 - MAX_TOMBSTONES - 1);
-        life.finish_checkpoint_snapshot(shard, cut);
+        life.finish_checkpoint_snapshot(shard, cut, Preparation::Wait)
+            .unwrap();
 
         block.register_fixture(page, None, 1, false);
         life.index.remove(&id);
-        let latest = life.checkpoint_cut(shard, false).unwrap();
+        let latest = life.checkpoint_cut(shard, Preparation::Wait).unwrap();
         assert!(latest.dirty);
         assert!(!latest.snapshot_required);
         let removed = life
-            .checkpoint_tombstones(shard, latest.membership, 1, false)
+            .checkpoint_tombstones(shard, latest.membership, 1, Preparation::Wait)
             .unwrap();
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].0, latest.membership);
