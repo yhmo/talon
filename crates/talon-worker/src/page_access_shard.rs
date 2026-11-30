@@ -1,248 +1,637 @@
-//! Advisory shard snapshots and append-only access deltas.
-mod journal;
-use crate::page_access_store::{AccessRecovery, AccessSnapshot, PageAccessStore};
-use crate::page_lifecycle::disk_shard;
-pub(crate) use journal::{encode_delta, flush, JournalState};
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
-use talon_core::BlockId;
-use tokio::io::AsyncWriteExt;
+//! Advisory ages, addressed by the catalog's durable block incarnation.
+use crate::background::BackgroundBudget;
+use crate::block_key::BlockKey;
+use crate::catalog::DiskId;
+use std::{
+    fs::File,
+    future::Future,
+    hash::{DefaultHasher, Hash, Hasher},
+    io::{self, BufReader, Read},
+    path::Path,
+    sync::Arc,
+};
+use tokio::{
+    io::{AsyncSeekExt, AsyncWriteExt},
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
+    time::Instant,
+};
 use xxhash_rust::xxh3::xxh3_64;
 
-const MAGIC: &[u8; 8] = b"TLNSHR01";
+const SNAPSHOT_MAGIC: &[u8; 8] = b"TLNSHR03";
+const LOG_MAGIC: &[u8; 8] = b"TLNPAL02";
 pub(crate) const LOG_NAME: &str = "access.log";
 pub(crate) const FILE_NAME: &str = "access.shard";
 pub(crate) const TEMP_PREFIX: &str = "access.shard.tmp.";
-// A malformed or exceptionally large shard must not allocate unbounded memory.
-pub(crate) const MAX_BYTES: usize = 64 * 1024 * 1024;
-pub(crate) struct ShardRecovery {
-    pub records: HashMap<BlockId, AccessRecovery>,
+const HEADER: usize = 20;
+const FRAME_HEADER: usize = 12;
+const GROUP_HEADER: usize = 11;
+pub(crate) const PAGE_BYTES: usize = 12;
+pub(crate) const FRAME_BYTES: usize = 64 << 10;
+const MAX_BODY: usize = FRAME_BYTES - FRAME_HEADER;
+const COMPACT_BYTES: u64 = 1 << 20;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Address {
+    Catalog(DiskId),
+    Standalone(u64),
+}
+
+impl Address {
+    pub(crate) fn of(disk: Option<DiskId>, key: &BlockKey) -> Self {
+        disk.map_or_else(
+            || {
+                // Match PagedBlockStore's standalone disk directory.
+                let mut hasher = DefaultHasher::new();
+                key.hash(&mut hasher);
+                Self::Standalone(hasher.finish())
+            },
+            Self::Catalog,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct JournalState {
+    pub generation: u64,
+    pub snapshot_bytes: u64,
+    pub log_bytes: u64,
+    pub full: bool,
+}
+
+impl Default for JournalState {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            snapshot_bytes: 0,
+            log_bytes: 0,
+            full: true,
+        }
+    }
+}
+
+impl JournalState {
+    pub fn compact(self) -> bool {
+        self.full || self.log_bytes >= COMPACT_BYTES.max(self.snapshot_bytes.div_ceil(2))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum Flush {
+    Periodic(Option<watch::Receiver<bool>>),
+    Shutdown { deadline: Instant, bytes: usize },
+}
+
+impl Flush {
+    pub fn check(&self) -> io::Result<()> {
+        let stopped = match self {
+            Self::Periodic(stop) => stop.as_ref().is_some_and(|stop| *stop.borrow()),
+            Self::Shutdown { deadline, .. } => Instant::now() >= *deadline,
+        };
+        if stopped {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
+
+    pub fn byte_limit(&self) -> usize {
+        match self {
+            Self::Periodic(_) => usize::MAX,
+            Self::Shutdown { bytes, .. } => *bytes,
+        }
+    }
+
+    pub async fn wait<T>(&self, work: impl Future<Output = T>) -> io::Result<T> {
+        self.check()?;
+        match self {
+            Self::Periodic(Some(stop)) => {
+                let mut stop = stop.clone();
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|stopped| *stopped) => Err(io::ErrorKind::Interrupted.into()),
+                    result = work => Ok(result),
+                }
+            }
+            Self::Periodic(None) => Ok(work.await),
+            Self::Shutdown { deadline, .. } => tokio::time::timeout_at(*deadline, work)
+                .await
+                .map_err(|_| io::ErrorKind::Interrupted.into()),
+        }
+    }
+
+    async fn grant(
+        &self,
+        budget: Option<&BackgroundBudget>,
+        slots: &Arc<Semaphore>,
+        bytes: usize,
+    ) -> io::Result<OwnedSemaphorePermit> {
+        self.wait(async {
+            if let Some(budget) = budget.filter(|_| bytes != 0) {
+                budget.bytes(bytes).await;
+            }
+            slots
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("background I/O slots remain open")
+        })
+        .await
+    }
+}
+
+fn header(magic: &[u8; 8], page_size: u32, generation: u64) -> [u8; HEADER] {
+    let mut bytes = [0; HEADER];
+    bytes[..8].copy_from_slice(magic);
+    bytes[8..16].copy_from_slice(&generation.to_le_bytes());
+    bytes[16..].copy_from_slice(&page_size.to_le_bytes());
+    bytes
+}
+
+fn open_access(path: &Path) -> io::Result<Option<BufReader<File>>> {
+    match File::open(path) {
+        Ok(file) => Ok(Some(BufReader::with_capacity(FRAME_BYTES, file))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_header(reader: &mut impl Read, magic: &[u8; 8]) -> io::Result<Option<(u64, u32)>> {
+    let mut bytes = [0; HEADER];
+    if !read_complete(reader, &mut bytes)? || &bytes[..8] != magic {
+        return Ok(None);
+    }
+    let generation = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let page_size = u32::from_le_bytes(bytes[16..].try_into().unwrap());
+    Ok((generation != 0).then_some((generation, page_size)))
+}
+
+fn read_complete(reader: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
+    match reader.read_exact(bytes) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn next_generation(log: &Path, base: u64) -> io::Result<u64> {
+    // The old log can survive a crash after the snapshot rename.
+    let log_generation = match open_access(log)? {
+        Some(mut reader) => {
+            read_header(&mut reader, LOG_MAGIC)?.map_or(0, |(generation, _)| generation)
+        }
+        None => 0,
+    };
+    let previous = if base == 0 { log_generation } else { base };
+    let next = previous.checked_add(1).unwrap_or(1);
+    Ok(if next == log_generation {
+        next.checked_add(1).unwrap_or(1)
+    } else {
+        next
+    })
+}
+
+pub(crate) struct Recovery {
+    pub journal: JournalState,
+    pub corrupt: bool,
+}
+
+impl Recovery {
+    fn corrupt() -> Self {
+        Self {
+            journal: JournalState::default(),
+            corrupt: true,
+        }
+    }
+}
+
+/// Apply frames to the already recovered residency index. A corrupt base is
+/// rejected by the caller. A damaged log keeps its verified prefix and requires
+/// a new cut. OS read errors propagate separately from format errors.
+pub(crate) fn recover(
+    dir: &Path,
+    shard: usize,
+    page_size: u32,
+    mut apply: impl FnMut(Address, bool, &[(u32, u64)]),
+) -> io::Result<Option<Recovery>> {
+    let Some(mut snapshot) = open_access(&dir.join(FILE_NAME))? else {
+        return Ok(None);
+    };
+    let Some((generation, size)) = read_header(&mut snapshot, SNAPSHOT_MAGIC)? else {
+        return Ok(Some(Recovery::corrupt()));
+    };
+    if size != page_size {
+        return Ok(Some(Recovery::corrupt()));
+    }
+    let snapshot_end = replay(&mut snapshot, shard, true, &mut apply)?;
+    let Some(snapshot_bytes) = snapshot_end else {
+        return Ok(Some(Recovery::corrupt()));
+    };
+    let mut state = JournalState {
+        generation,
+        snapshot_bytes,
+        log_bytes: 0,
+        full: false,
+    };
+    if let Some(mut log) = open_access(&dir.join(LOG_NAME))? {
+        match read_header(&mut log, LOG_MAGIC)? {
+            Some((id, size)) if id == generation && size == page_size => {
+                match replay(&mut log, shard, false, &mut apply)? {
+                    Some(end) => state.log_bytes = end,
+                    None => state.full = true,
+                }
+            }
+            Some((id, _)) if id != generation => {}
+            _ => state.full = true,
+        }
+    }
+    Ok(Some(Recovery {
+        journal: state,
+        corrupt: false,
+    }))
+}
+
+fn replay(
+    reader: &mut impl Read,
+    shard: usize,
+    snapshot: bool,
+    apply: &mut impl FnMut(Address, bool, &[(u32, u64)]),
+) -> io::Result<Option<u64>> {
+    let mut bytes = vec![0; MAX_BODY];
+    let mut pages = Vec::new();
+    let mut end = HEADER as u64;
+    loop {
+        let mut frame = [0; FRAME_HEADER];
+        match reader.read_exact(&mut frame[..1]) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Ok((!snapshot).then_some(end));
+            }
+            Err(error) => return Err(error),
+        }
+        if !read_complete(reader, &mut frame[1..])? {
+            return Ok(None);
+        }
+        let len = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+        let checksum = u64::from_le_bytes(frame[4..].try_into().unwrap());
+        if len > MAX_BODY
+            || !read_complete(reader, &mut bytes[..len])?
+            || xxh3_64(&bytes[..len]) != checksum
+        {
+            return Ok(None);
+        }
+        end += (FRAME_HEADER + len) as u64;
+        if len == 0 {
+            return Ok((snapshot && !read_complete(reader, &mut frame[..1])?).then_some(end));
+        }
+        // Validate the entire frame before applying any of its groups.
+        if !groups(&bytes[..len], shard, |_, _, _| {}) {
+            return Ok(None);
+        }
+        groups(&bytes[..len], shard, |address, replace, entries| {
+            pages.clear();
+            pages.extend(entries.chunks_exact(PAGE_BYTES).map(|entry| {
+                (
+                    u32::from_le_bytes(entry[..4].try_into().unwrap()),
+                    u64::from_le_bytes(entry[4..].try_into().unwrap()),
+                )
+            }));
+            apply(address, replace, &pages);
+        });
+    }
+}
+
+fn groups(mut bytes: &[u8], shard: usize, mut visit: impl FnMut(Address, bool, &[u8])) -> bool {
+    while !bytes.is_empty() {
+        if bytes.len() < GROUP_HEADER {
+            return false;
+        }
+        let raw = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let flags = bytes[8];
+        if raw >> 56 != shard as u64 || flags > 3 {
+            return false;
+        }
+        let address = if flags & 2 != 0 {
+            Address::Standalone(raw)
+        } else if let Some(disk_id) = DiskId::from_raw(raw) {
+            Address::Catalog(disk_id)
+        } else {
+            return false;
+        };
+        let count = u16::from_le_bytes(bytes[9..11].try_into().unwrap()) as usize;
+        let len = count * PAGE_BYTES;
+        let replace = flags & 1 != 0;
+        bytes = &bytes[GROUP_HEADER..];
+        if len > bytes.len() || (count == 0 && !replace) {
+            return false;
+        }
+        visit(address, replace, &bytes[..len]);
+        bytes = &bytes[len..];
+    }
+    true
+}
+
+pub(crate) struct Writer<'a> {
+    dir: &'a Path,
+    file: tokio::fs::File,
+    temp: Option<tempfile::TempPath>,
+    start: u64,
+    end: u64,
+    body: Vec<u8>,
+    mode: &'a Flush,
+    budget: Option<&'a BackgroundBudget>,
+    slots: &'a Arc<Semaphore>,
+    page_size: u32,
+    generation: u64,
+    initialized: bool,
+    append: bool,
+    damaged: bool,
+    published: bool,
+}
+
+impl<'a> Writer<'a> {
+    pub async fn open(
+        dir: &'a Path,
+        page_size: u32,
+        state: &mut JournalState,
+        full: bool,
+        mode: &'a Flush,
+        budget: Option<&'a BackgroundBudget>,
+        slots: &'a Arc<Semaphore>,
+    ) -> anyhow::Result<Self> {
+        let mut generation = state.generation;
+        let mut temp = None;
+        let mut start = state.log_bytes;
+        let initialized = !full && start == 0;
+        if initialized && mode.byte_limit() < HEADER {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
+        let io = mode
+            .grant(budget, slots, if initialized { HEADER } else { 0 })
+            .await?;
+        let file = if full {
+            let root = dir.to_owned();
+            let (id, file, path) = tokio::task::spawn_blocking(move || {
+                let id = next_generation(&root.join(LOG_NAME), generation)?;
+                let (file, path) = temporary(&root)?;
+                Ok::<_, io::Error>((id, file, path))
+            })
+            .await??;
+            generation = id;
+            temp = Some(path);
+            start = 0;
+            tokio::fs::File::from_std(file)
+        } else {
+            if initialized {
+                let mut file = publish_log(dir, page_size, generation).await?;
+                start = HEADER as u64;
+                state.log_bytes = start;
+                file.seek(io::SeekFrom::Start(start)).await?;
+                file
+            } else {
+                let path = dir.join(LOG_NAME);
+                let opened = tokio::fs::OpenOptions::new().write(true).open(path).await;
+                let mut file = match opened {
+                    Ok(file) => file,
+                    Err(error) => {
+                        state.full = true;
+                        return Err(error.into());
+                    }
+                };
+                if file.metadata().await?.len() != start {
+                    state.full = true;
+                    anyhow::bail!("page access log length changed");
+                }
+                file.seek(io::SeekFrom::Start(start)).await?;
+                file
+            }
+        };
+        drop(io);
+        let mut writer = Self {
+            dir,
+            file,
+            temp,
+            start,
+            end: start,
+            body: Vec::with_capacity(FRAME_BYTES),
+            mode,
+            budget,
+            slots,
+            page_size,
+            generation,
+            initialized,
+            append: !full,
+            damaged: false,
+            published: false,
+        };
+        if full {
+            writer
+                .write(&header(SNAPSHOT_MAGIC, page_size, generation))
+                .await?;
+        }
+        Ok(writer)
+    }
+
+    pub async fn push(
+        &mut self,
+        address: Address,
+        mut replace: bool,
+        mut pages: &[(u32, u64)],
+    ) -> anyhow::Result<()> {
+        while replace || !pages.is_empty() {
+            let need = GROUP_HEADER + usize::from(!pages.is_empty()) * PAGE_BYTES;
+            if self.body.len() + need > MAX_BODY {
+                self.frame().await?;
+            }
+            let count = pages
+                .len()
+                .min((MAX_BODY - self.body.len() - GROUP_HEADER) / PAGE_BYTES);
+            let (raw, standalone) = match address {
+                Address::Catalog(id) => (id.raw(), false),
+                Address::Standalone(raw) => (raw, true),
+            };
+            self.body.extend_from_slice(&raw.to_le_bytes());
+            self.body
+                .push(u8::from(replace) | (u8::from(standalone) << 1));
+            self.body.extend_from_slice(&(count as u16).to_le_bytes());
+            for &(page, age) in &pages[..count] {
+                self.body.extend_from_slice(&page.to_le_bytes());
+                self.body.extend_from_slice(&age.to_le_bytes());
+            }
+            replace = false;
+            pages = &pages[count..];
+        }
+        Ok(())
+    }
+
+    async fn frame(&mut self) -> anyhow::Result<()> {
+        let body = std::mem::replace(&mut self.body, Vec::with_capacity(FRAME_BYTES));
+        let mut bytes = Vec::with_capacity(FRAME_HEADER + body.len());
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&xxh3_64(&body).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        self.write(&bytes).await
+    }
+
+    async fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        let new_end = self.end + bytes.len() as u64;
+        let used = new_end - self.start + if self.initialized { HEADER as u64 } else { 0 };
+        if used > self.mode.byte_limit() as u64 {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
+        let _io = self
+            .mode
+            .grant(self.budget, self.slots, bytes.len())
+            .await?;
+        let result = async {
+            self.file.write_all(bytes).await?;
+            // Wait for the write before releasing the grant.
+            self.file.flush().await?;
+            if self.append {
+                #[cfg(test)]
+                crate::page_access_store::checkpoint_fault("file_sync")?;
+                self.file.sync_all().await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = result {
+            if self.append {
+                // Truncation is part of the same admitted I/O operation.
+                let rollback = async {
+                    self.file.set_len(self.end).await?;
+                    self.file.sync_all().await
+                }
+                .await;
+                if let Err(error) = rollback {
+                    self.damaged = true;
+                    tracing::warn!(%error, "rolling back page access append failed");
+                }
+            }
+            return Err(error);
+        }
+        self.end = new_end;
+        Ok(())
+    }
+
+    pub async fn finish(&mut self, state: &mut JournalState) -> anyhow::Result<()> {
+        if !self.body.is_empty() {
+            self.frame().await?;
+        }
+        if self.temp.is_some() {
+            self.frame().await?; // Empty frame seals the snapshot.
+            let _io = self.mode.grant(self.budget, self.slots, HEADER).await?;
+            #[cfg(test)]
+            crate::page_access_store::checkpoint_fault("file_sync")?;
+            self.file.sync_all().await?;
+            let path = self.temp.take().expect("snapshot temp");
+            #[cfg(test)]
+            crate::page_access_store::checkpoint_fault("rename")?;
+            let target = self.dir.join(FILE_NAME);
+            tokio::task::spawn_blocking(move || path.persist(target)).await??;
+            #[cfg(test)]
+            crate::page_access_store::checkpoint_fault("directory_sync")?;
+            sync_dir(self.dir).await?;
+            publish_log(self.dir, self.page_size, self.generation).await?;
+            *state = JournalState {
+                generation: self.generation,
+                snapshot_bytes: self.end,
+                log_bytes: HEADER as u64,
+                full: false,
+            };
+            self.published = true;
+        }
+        Ok(())
+    }
+
+    pub fn written(&self) -> usize {
+        if self.append {
+            (self.end - self.start) as usize + if self.initialized { HEADER } else { 0 }
+        } else if self.published {
+            self.end as usize + HEADER
+        } else {
+            0
+        }
+    }
+
+    pub fn record_progress(&self, state: &mut JournalState) {
+        if self.append {
+            state.log_bytes = self.end;
+            state.full |= self.damaged;
+        }
+    }
+}
+
+fn temporary(dir: &Path) -> io::Result<(File, tempfile::TempPath)> {
+    tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .tempfile_in(dir)
+        .map(|temp| temp.into_parts())
+}
+
+async fn sync_dir(dir: &Path) -> io::Result<()> {
+    tokio::fs::File::open(dir).await?.sync_all().await
+}
+
+/// A new header is published only after the corresponding snapshot is durable.
+async fn publish_log(
+    dir: &Path,
+    page_size: u32,
+    generation: u64,
+) -> anyhow::Result<tokio::fs::File> {
+    let root = dir.to_owned();
+    let file = tokio::task::spawn_blocking(move || {
+        let (mut file, temp) = temporary(&root)?;
+        std::io::Write::write_all(&mut file, &header(LOG_MAGIC, page_size, generation))?;
+        file.sync_all()?;
+        temp.persist(root.join(LOG_NAME))?;
+        File::open(&root)?.sync_all()?;
+        Ok::<_, anyhow::Error>(file)
+    })
+    .await??;
+    Ok(tokio::fs::File::from_std(file))
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+pub(crate) fn standalone(key: &talon_core::BlockId) -> Address {
+    Address::of(None, &BlockKey::new(key))
+}
+
+#[cfg(test)]
+pub(crate) struct Loaded {
+    pub records: std::collections::HashMap<Address, crate::page_access_store::AccessRecovery>,
     pub corrupt: bool,
     pub journal: JournalState,
 }
 
-pub(crate) fn load(dir: &Path, shard: usize, page_size: u32, now: u64) -> Option<ShardRecovery> {
-    let path = dir.join(FILE_NAME);
-    let result = (|| -> anyhow::Result<_> {
-        let mut bytes = Vec::new();
-        match File::open(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            file => file?.take(MAX_BYTES as u64 + 17).read_to_end(&mut bytes)?,
-        };
-        anyhow::ensure!(
-            bytes.len() >= 24 && bytes.len() <= MAX_BYTES + 16,
-            "invalid shard length"
-        );
-        let (bytes, generation) = journal::unwrap_snapshot(&bytes)?;
-        let end = bytes.len() - 8;
-        anyhow::ensure!(
-            xxh3_64(&bytes[..end]) == u64::from_le_bytes(bytes[end..].try_into()?),
-            "shard checksum mismatch"
-        );
-        anyhow::ensure!(
-            &bytes[..8] == MAGIC && u32::from_le_bytes(bytes[8..12].try_into()?) == page_size,
-            "shard format or page size mismatch"
-        );
-        let count = u32::from_le_bytes(bytes[12..16].try_into()?);
-        let mut input = &bytes[16..end];
-        let mut records = HashMap::new();
-        for _ in 0..count {
-            anyhow::ensure!(input.len() >= 4, "truncated shard record");
-            let n = u32::from_le_bytes(input[..4].try_into()?) as usize;
-            input = &input[4..];
-            anyhow::ensure!(n >= 48 && n <= input.len(), "invalid shard record length");
-            let record = &input[..n];
-            input = &input[n..];
-            let identity_len = u32::from_le_bytes(record[12..16].try_into()?) as usize;
-            anyhow::ensure!(
-                identity_len <= record.len() - 16,
-                "invalid block identity length"
-            );
-            let id: BlockId = serde_json::from_slice(&record[16..16 + identity_len])?;
-            anyhow::ensure!(disk_shard(&id) == shard, "block in wrong shard");
-            let recovered = PageAccessStore::decode_bytes(record, &id, page_size, now)?;
-            anyhow::ensure!(
-                records.insert(id, recovered).is_none(),
-                "duplicate block identity"
-            );
-        }
-        anyhow::ensure!(input.is_empty(), "trailing shard data");
-        let mut state = JournalState {
-            generation,
-            snapshot_bytes: bytes.len() as u64,
-            ..Default::default()
-        };
-        if generation > 0 {
-            journal::replay(
-                dir,
-                generation,
-                shard,
-                page_size,
-                now,
-                &mut records,
-                &mut state,
-            )?;
-        }
-        Ok(Some(ShardRecovery {
-            records,
-            corrupt: false,
-            journal: state,
-        }))
-    })();
-    match result {
-        Ok(value) => value,
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "invalid shard checkpoint; ignoring legacy access metadata");
-            Some(ShardRecovery {
-                records: HashMap::new(),
-                corrupt: true,
-                journal: JournalState::default(),
-            })
-        }
-    }
-}
-
-/// Caller holds the shard checkpoint gate through publication and directory sync.
-/// No block gate is held: a snapshot may become stale exactly as an unsaved access
-/// can, but it neither publishes residency nor clears a newer dirty revision.
 #[cfg(test)]
-pub(crate) async fn checkpoint<'a>(
-    dir: &Path,
-    page_size: u32,
-    records: impl Iterator<Item = (&'a BlockId, &'a AccessSnapshot)>,
-) -> anyhow::Result<usize> {
-    let bytes = encode(page_size, records)?;
-    publish(dir, bytes, None).await
-}
-
-pub(crate) fn encode<'a>(
-    page_size: u32,
-    records: impl Iterator<Item = (impl serde::Serialize, &'a AccessSnapshot)>,
-) -> anyhow::Result<Vec<u8>> {
-    let mut bytes = Vec::from(*MAGIC);
-    bytes.extend_from_slice(&page_size.to_le_bytes());
-    bytes.extend_from_slice(&0_u32.to_le_bytes());
-    let mut count = 0_u32;
-    for (id, snapshot) in records {
-        let record = PageAccessStore::encode(&id, page_size, snapshot)?;
-        anyhow::ensure!(
-            bytes.len() + record.len() + 12 <= MAX_BYTES,
-            "access shard exceeds 64 MiB limit"
-        );
-        bytes.extend_from_slice(&(u32::try_from(record.len())?).to_le_bytes());
-        bytes.extend_from_slice(&record);
-        count += 1;
-    }
-    bytes[12..16].copy_from_slice(&count.to_le_bytes());
-    bytes.extend_from_slice(&xxh3_64(&bytes).to_le_bytes());
-    Ok(bytes)
-}
-
-/// The caller retains the shard gate and mutation ownership across every await.
-#[cfg(test)]
-pub(crate) async fn publish(
-    dir: &Path,
-    bytes: Vec<u8>,
-    resources: Option<&crate::background::BackgroundBudget>,
-) -> anyhow::Result<usize> {
-    publish_named(dir, FILE_NAME, bytes, resources).await
-}
-
-async fn publish_named(
-    dir: &Path,
-    name: &str,
-    bytes: Vec<u8>,
-    resources: Option<&crate::background::BackgroundBudget>,
-) -> anyhow::Result<usize> {
-    // Shard directories are retained by cleanup. Never recreate a missing one.
-    let directory = dir.to_owned();
-    let (file, temp_path) = tokio::task::spawn_blocking(move || {
-        tempfile::Builder::new()
-            .prefix(TEMP_PREFIX)
-            .tempfile_in(directory)
-            .map(|temp| temp.into_parts())
+pub(crate) fn load(dir: &Path, shard: usize, page_size: u32, now: u64) -> Option<Loaded> {
+    let mut records =
+        std::collections::HashMap::<_, crate::page_access_store::AccessRecovery>::new();
+    let result = recover(dir, shard, page_size, |address, replace, pages| {
+        if replace {
+            records.remove(&address);
+        }
+        if !pages.is_empty() {
+            let block = records.entry(address).or_default();
+            for &(page, age) in pages {
+                if age > now {
+                    block.records.remove(&page);
+                    block.future += 1;
+                } else {
+                    block.records.insert(page, age);
+                }
+            }
+        }
     })
-    .await??;
-    let mut file = tokio::fs::File::from_std(file);
-    let defaults;
-    let resources = match resources {
-        Some(resources) => resources,
-        None => {
-            defaults =
-                crate::background::BackgroundBudget::new(&talon_core::WorkerConfig::default());
-            &defaults
-        }
-    };
-    for chunk in bytes.chunks(64 * 1024) {
-        resources.bytes(chunk.len()).await;
-        file.write_all(chunk).await?;
+    .unwrap()?;
+    if result.corrupt {
+        records.clear();
     }
-    #[cfg(test)]
-    crate::page_access_store::checkpoint_fault("file_sync")?;
-    file.flush().await?;
-    file.sync_all().await?;
-    #[cfg(test)]
-    crate::page_access_store::checkpoint_fault("rename")?;
-    let target = dir.join(name);
-    tokio::task::spawn_blocking(move || temp_path.persist(target)).await??;
-    #[cfg(test)]
-    crate::page_access_store::checkpoint_fault("directory_sync")?;
-    tokio::fs::File::open(dir).await?.sync_all().await?;
-    Ok(bytes.len())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::page_access_store::FAIL_CHECKPOINT;
-    use talon_core::{Backend, ObjectId, Version};
-
-    #[tokio::test]
-    async fn failures_retain_atomic_snapshot_and_decoder_rejects_invalid_shards() {
-        let dir = tempfile::tempdir().unwrap();
-        let id = BlockId::new(
-            ObjectId::new(Backend::S3, "bucket", "key"),
-            0,
-            64,
-            Version::new("v1"),
-        );
-        let shard = disk_shard(&id);
-        let old = AccessSnapshot {
-            revision: 1,
-            sampled_at: 10,
-            records: vec![(0, 10)],
-        };
-        let new = AccessSnapshot {
-            revision: 2,
-            sampled_at: 20,
-            records: vec![(0, 20)],
-        };
-        for stage in ["file_sync", "rename", "directory_sync"] {
-            checkpoint(dir.path(), 16, std::iter::once((&id, &old)))
-                .await
-                .unwrap();
-            FAIL_CHECKPOINT.with(|f| f.set(Some(stage)));
-            let result = checkpoint(dir.path(), 16, std::iter::once((&id, &new))).await;
-            FAIL_CHECKPOINT.with(|f| f.set(None));
-            assert!(result.is_err());
-            let r = load(dir.path(), shard, 16, 30).unwrap();
-            assert!(!r.corrupt);
-            assert_eq!(
-                r.records[&id].records[&0],
-                if stage == "directory_sync" { 20 } else { 10 }
-            );
-            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-        }
-        assert!(load(dir.path(), (shard + 1) % 256, 16, 30).unwrap().corrupt);
-        assert!(load(dir.path(), shard, 32, 30).unwrap().corrupt);
-        checkpoint(dir.path(), 16, [(&id, &old), (&id, &new)].into_iter())
-            .await
-            .unwrap();
-        assert!(load(dir.path(), shard, 16, 30).unwrap().corrupt);
-        let file = File::create(dir.path().join(FILE_NAME)).unwrap();
-        file.set_len(MAX_BYTES as u64 + 1).unwrap();
-        assert!(load(dir.path(), shard, 16, 30).unwrap().corrupt);
-    }
+    Some(Loaded {
+        records,
+        corrupt: result.corrupt,
+        journal: result.journal,
+    })
 }
