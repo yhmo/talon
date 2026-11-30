@@ -216,7 +216,7 @@ impl NamespaceRuntimes {
             None
         };
         let recovery_started = Instant::now();
-        let index = Arc::new(catalog.index(config.l2_page_size_bytes as u32));
+        let (index, recovered_pages) = catalog.startup_index(config.l2_page_size_bytes as u32)?;
         tracing::info!(root = %root.display(), blocks = index.len(),
             elapsed_ms = recovery_started.elapsed().as_millis() as u64,
             "cache index restored");
@@ -225,7 +225,7 @@ impl NamespaceRuntimes {
             store,
             paged,
             small,
-            index,
+            RuntimeIndex::RecoveredCatalog(index),
             Arc::new(InFlightLoads::new()),
             self.backend.clone(),
             config.block_size,
@@ -260,7 +260,8 @@ impl NamespaceRuntimes {
             self.l1_budget.clone(),
         ));
         let page_gc_started = Instant::now();
-        worker = worker.with_page_gc(PageGcConfig::from(&config))?;
+        let page_gc = PageGcConfig::from(&config);
+        worker = worker.with_recovered_page_gc(page_gc, Some(recovered_pages))?;
         tracing::info!(root = %root.display(),
             page_gc_ms = page_gc_started.elapsed().as_secs_f64() * 1000.0,
             "cache runtime page recovery phases");
@@ -4098,6 +4099,153 @@ page_tti_hours = 2
                 assert_eq!(r.checkpoint_access_times().await.blocks, 1, "{stage}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_startup_restores_mixed_residency_policy_totals_and_page_ages() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config();
+        let root = open(dir.path(), &cfg, Arc::default());
+        let worker = root.default_runtime();
+        let paged = block(16);
+        let mut whole = paged.clone();
+        whole.offset = 16;
+        let file = Bytes::from_static(b"whole");
+        worker.store.put(&whole, file.clone()).await.unwrap();
+        worker.page_clock.set(10_000);
+        for (page, data) in [(0, b"left"), (1, b"next")] {
+            worker
+                .commit_fetched_page(&paged, PageIndex(page), 16, Bytes::copy_from_slice(data))
+                .await
+                .unwrap();
+        }
+        worker.store.put(&paged, file.clone()).await.unwrap(); // Hidden by the paged row.
+        worker.checkpoint_catalog().await.unwrap();
+        let report = worker.checkpoint_access_times().await;
+        assert_eq!((report.blocks, report.failures), (1, 0));
+        let age = 10_001;
+        worker.page_clock.set(age);
+        worker
+            .page_lifecycle
+            .block(&paged)
+            .acquire(PageIndex(1))
+            .unwrap()
+            .record_access(age);
+        let background = super::super::background::WorkerBackground::start(root.clone(), &cfg);
+        background.shutdown().await;
+
+        let expected = (
+            worker.index.len(),
+            worker.index.page_count(),
+            worker.index.resident_bytes(),
+            worker.lru.total_bytes(),
+            worker.lru.len(),
+        );
+        assert_eq!((expected.0, expected.1, expected.4), (2, 2, 3));
+        assert_eq!(expected.2, expected.3);
+        assert_eq!(expected.2, 3 * disk_unit());
+        drop(root);
+
+        let root = open(dir.path(), &cfg, Arc::default());
+        let worker = root.default_runtime();
+        assert_eq!(
+            (
+                worker.index.len(),
+                worker.index.page_count(),
+                worker.index.resident_bytes(),
+                worker.lru.total_bytes(),
+                worker.lru.len()
+            ),
+            expected
+        );
+        assert_eq!(
+            worker.page_lifecycle.block(&paged).last_access(0),
+            Some(10_000)
+        );
+        assert_eq!(
+            worker.page_lifecycle.block(&paged).last_access(1),
+            Some(age)
+        );
+        assert_eq!(worker.page_gc_metrics.missing.get(), 0);
+        assert_eq!(worker.store.get_bytes(&whole).await.unwrap(), file);
+        assert_eq!(worker.store.get_bytes(&paged).await.unwrap(), file);
+        assert_eq!(
+            worker
+                .paged
+                .as_ref()
+                .unwrap()
+                .get_page_bytes(&paged, PageIndex(1), 4)
+                .await
+                .unwrap(),
+            Bytes::from_static(b"next")
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_recovery_counts_ages_after_page_tombstones() {
+        use crate::page_access_shard::{Address, Flush, Preparation, Writer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config();
+        let root = open(dir.path(), &cfg, Arc::default());
+        let worker = root.default_runtime();
+        let block = block(16);
+        worker.page_clock.set(10_000);
+        for page in [0, 1] {
+            worker
+                .commit_fetched_page(&block, PageIndex(page), 16, Bytes::from_static(b"page"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(worker.checkpoint_access_times().await.blocks, 1);
+        let paged = worker.paged.as_ref().unwrap();
+        let block_dir = paged.dir_for(&block);
+        let shard = crate::page_lifecycle::disk_shard(&block);
+        let gate = worker.page_lifecycle.checkpoint_gate(shard);
+        let mut state = gate.lock().await;
+        let slot = worker
+            .index
+            .with_pages(&block, false, |slot, _| slot)
+            .unwrap();
+        let address = worker.page_lifecycle.recovery_address(slot).unwrap();
+        assert!(matches!(address, Address::Catalog(_)));
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut writer = Writer::open(
+            block_dir.parent().unwrap(),
+            paged.page_size(),
+            &mut state,
+            false,
+            &Flush::Periodic(None),
+            None,
+            &slots,
+        )
+        .await
+        .unwrap();
+        // Replay a tombstone after the same page becomes resident again, before
+        // its new age reaches disk.
+        writer.push_tombstone(address, Some(0)).await.unwrap();
+        writer.push_ages(address, &[(0, u64::MAX)]).await.unwrap();
+        writer.push_tombstone(address, Some(0)).await.unwrap();
+        writer.finish(&mut state).await.unwrap();
+        drop(writer);
+        drop(state);
+        drop(root);
+
+        let root = open(dir.path(), &cfg, Arc::default());
+        let worker = root.default_runtime();
+        let state = worker.page_lifecycle.block(&block);
+        assert_eq!(worker.index.page_count(), 2);
+        assert_eq!(state.last_access(0), None);
+        assert_eq!(state.last_access(1), Some(10_000));
+        assert_eq!(worker.page_gc_metrics.missing.get(), 1);
+        assert_eq!(worker.page_gc_metrics.future.get(), 1);
+        assert!(
+            !worker
+                .page_lifecycle
+                .checkpoint_cut(shard, Preparation::Wait)
+                .unwrap()
+                .snapshot_required
+        );
     }
 
     #[tokio::test]

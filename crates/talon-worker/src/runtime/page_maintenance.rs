@@ -1,8 +1,9 @@
 //! Page mutations are owned worker tasks: cancellation never splits disk and index updates.
 use super::*;
 use crate::block_key::BlockKey;
+use crate::index::PagedAccessRecovery;
 use crate::page_access_shard::{
-    self, Flush, Preparation, Writer, GROUP_HEADER, MAX_REMOVAL_BYTES, PAGE_BYTES,
+    self, Address, Flush, Preparation, Writer, GROUP_HEADER, MAX_REMOVAL_BYTES, PAGE_BYTES,
 };
 use crate::page_access_store::PageAccessStore;
 use crate::page_gc::{CheckpointReport, GcReport};
@@ -204,7 +205,15 @@ impl WorkerRuntime {
     }
 
     /// Configure page idle collection and restore persisted ages before serving traffic.
-    pub fn with_page_gc(mut self, config: PageGcConfig) -> anyhow::Result<Self> {
+    pub fn with_page_gc(self, config: PageGcConfig) -> anyhow::Result<Self> {
+        self.with_recovered_page_gc(config, None)
+    }
+
+    pub(super) fn with_recovered_page_gc(
+        mut self,
+        config: PageGcConfig,
+        recovered_pages: Option<PagedAccessRecovery>,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             config.interval_ms > 0
                 && config.checkpoint_interval_ms > 0
@@ -248,7 +257,7 @@ impl WorkerRuntime {
             small.enable_access_tracking()?;
         }
         if let Some(paged) = self.paged.as_ref() {
-            self.restore_paged_access(paged);
+            self.restore_paged_access(paged, recovered_pages);
         }
         self.page_gc_metrics
             .tti_seconds
@@ -261,13 +270,22 @@ impl WorkerRuntime {
         Ok(self)
     }
 
-    pub(super) fn restore_paged_access(&self, paged: &PagedBlockStore) {
+    fn restore_paged_access(
+        &self,
+        paged: &PagedBlockStore,
+        recovered_pages: Option<PagedAccessRecovery>,
+    ) {
         // Checkpoints also provide ages for enabling TTI through live settings.
         self.page_lifecycle.enable_access_tracking();
         let now = self.page_clock.now();
-        let slots = self.page_lifecycle.recovery_slots();
+        let slots = if recovered_pages.is_some() {
+            std::array::from_fn(|_| Vec::new())
+        } else {
+            self.page_lifecycle.recovery_slots()
+        };
         for (shard, slots) in slots.into_iter().enumerate() {
             let dir = paged.root().join(format!("{shard:02x}"));
+            let catalog = recovered_pages.as_ref().map(|pages| &pages[shard]);
             let addresses: HashMap<_, _> = slots
                 .iter()
                 .filter_map(|&slot| Some((self.page_lifecycle.recovery_address(slot)?, slot)))
@@ -280,18 +298,29 @@ impl WorkerRuntime {
                 paged.page_size(),
                 now,
                 |address, change| {
-                    if let Some(&slot) = addresses.get(&address) {
-                        future += self.page_lifecycle.replay_access(
-                            slot,
-                            change,
-                            now,
-                            replayed.entry(slot).or_default(),
-                        );
-                    }
+                    let slot = if let Some(catalog) = catalog {
+                        let Address::Catalog(disk_id) = address else {
+                            return;
+                        };
+                        let Some(block) = catalog.get(&disk_id) else {
+                            return;
+                        };
+                        block.slot
+                    } else {
+                        let Some(&slot) = addresses.get(&address) else {
+                            return;
+                        };
+                        slot
+                    };
+                    future += self.page_lifecycle.replay_access(
+                        slot,
+                        change,
+                        now,
+                        replayed.entry(slot).or_default(),
+                    );
                 },
             );
             let mut rewrite = replayed.values().any(ReplayedAges::has_invalid);
-            drop(replayed);
             let mut corrupt = false;
             let mut reset = false;
             let sidecars = recovered.as_ref().is_ok_and(Option::is_none) && !paged.journaled();
@@ -305,7 +334,7 @@ impl WorkerRuntime {
                     recovery.journal
                 }
                 Ok(None) => {
-                    rewrite |= !slots.is_empty();
+                    rewrite |= !slots.is_empty() || catalog.is_some_and(|rows| !rows.is_empty());
                     Default::default()
                 }
                 Err(error) => {
@@ -316,7 +345,15 @@ impl WorkerRuntime {
                     Default::default()
                 }
             };
-            for slot in slots {
+            let mut missing_total = 0;
+            let mut corrupt_total = 0;
+            let resident_blocks = slots.into_iter().map(|slot| (slot, None)).chain(
+                catalog
+                    .into_iter()
+                    .flat_map(|blocks| blocks.values())
+                    .map(|block| (block.slot, Some(block))),
+            );
+            for (slot, catalog_block) in resident_blocks {
                 let (resident, missing) = if sidecars || legacy.is_some() {
                     let Some(state) = self.page_lifecycle.recovery_block(slot) else {
                         continue;
@@ -329,18 +366,26 @@ impl WorkerRuntime {
                     };
                     let (resident, missing) = state.restore_ages(&recovered.records);
                     if recovered.corrupt {
-                        self.page_gc_metrics.corrupt.add(resident);
+                        corrupt_total += resident;
                     }
                     future += recovered.future as u64;
                     (resident, missing)
+                } else if let Some(block) = catalog_block {
+                    let known = replayed.get(&slot).map_or(0, ReplayedAges::known_count);
+                    if reset && known != 0 {
+                        self.page_lifecycle.recovered_pages(slot, true);
+                    }
+                    (block.pages, block.pages - if reset { 0 } else { known })
                 } else {
                     self.page_lifecycle.recovered_pages(slot, reset)
                 };
                 if corrupt {
-                    self.page_gc_metrics.corrupt.add(resident);
+                    corrupt_total += resident;
                 }
-                self.page_gc_metrics.missing.add(missing);
+                missing_total += missing;
             }
+            self.page_gc_metrics.corrupt.add(corrupt_total);
+            self.page_gc_metrics.missing.add(missing_total);
             self.page_gc_metrics.future.add(future);
             journal.full |= rewrite;
             self.page_lifecycle.set_checkpoint_journal(shard, journal);

@@ -1546,6 +1546,10 @@ pub(crate) struct ReplayedAges {
 }
 
 impl ReplayedAges {
+    pub fn known_count(&self) -> u64 {
+        self.restored.len() as u64
+    }
+
     pub fn has_invalid(&self) -> bool {
         !self.invalid.is_empty()
     }
