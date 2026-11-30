@@ -1,17 +1,26 @@
 //! Page mutations are owned worker tasks: cancellation never splits disk and index updates.
 use super::*;
 use crate::block_key::BlockKey;
-use crate::page_access_shard::{self, Flush, Writer, GROUP_HEADER, PAGE_BYTES};
+use crate::page_access_shard::{
+    self, Change, Flush, Writer, GROUP_HEADER, MAX_REMOVAL_BYTES, PAGE_BYTES,
+};
 use crate::page_access_store::PageAccessStore;
 use crate::page_gc::{CheckpointReport, GcReport};
 use crate::page_lifecycle::{
     CheckpointInventory, CheckpointSample, GcCandidate, PageLifecycle, PagedMutation, SHARDS,
 };
+use talon_core::WorkerConfig;
 #[cfg(test)]
 type FrameSyncProbe = Box<dyn FnOnce()>;
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static BEFORE_ACCESS_INVENTORY: std::cell::RefCell<Option<FrameSyncProbe>> =
+        const { std::cell::RefCell::new(None) };
+    pub(super) static BEFORE_ACCESS_SAMPLE: std::cell::RefCell<Option<FrameSyncProbe>> =
+        const { std::cell::RefCell::new(None) };
+    pub(super) static BEFORE_ACCESS_SNAPSHOT_PUBLISH: std::cell::RefCell<Option<FrameSyncProbe>> =
+        const { std::cell::RefCell::new(None) };
     pub(super) static AFTER_ACCESS_FRAME_SYNC: std::cell::RefCell<Option<FrameSyncProbe>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -54,14 +63,12 @@ impl CheckpointFrame {
         membership: u64,
         flush: &Flush,
     ) -> std::io::Result<()> {
-        let shutdown = flush.is_shutdown();
+        let nonblocking = flush.nonblocking_preparation();
         for chunk in self.chunks {
-            if shutdown {
-                flush.check()?;
-            }
+            flush.check()?;
             chunk
                 .sample
-                .acknowledge(life, membership, &self.pages[chunk.records], shutdown)?;
+                .acknowledge(life, membership, &self.pages[chunk.records], nonblocking)?;
         }
         Ok(())
     }
@@ -77,7 +84,7 @@ impl CheckpointScan {
         capacity: usize,
     ) -> std::io::Result<(CheckpointFrame, bool)> {
         let mut frame = CheckpointFrame::default();
-        let nonblocking = flush.is_shutdown();
+        let nonblocking = flush.nonblocking_preparation();
         while capacity.saturating_sub(frame.used) >= MIN_PAGE_GROUP {
             flush.check()?;
             let max_pages = (capacity - frame.used - GROUP_HEADER) / PAGE_BYTES;
@@ -145,7 +152,7 @@ impl CheckpointScan {
                     self.shard,
                     &mut self.dirty_cursor,
                     self.ceiling,
-                    flush.is_shutdown(),
+                    flush.nonblocking_preparation(),
                 )?
                 .into_iter();
         }
@@ -249,37 +256,43 @@ impl WorkerRuntime {
                 &dir,
                 shard,
                 paged.page_size(),
-                |address, replace, pages| {
+                now,
+                |address, change| {
                     if let Some(&slot) = addresses.get(&address) {
-                        if replace {
-                            invalid.remove(&slot);
+                        match change {
+                            Change::Replace(_) => {
+                                invalid.remove(&slot);
+                            }
+                            Change::DeletePage(page) => {
+                                if let Some(pages) = invalid.get_mut(&slot) {
+                                    pages.remove(&page);
+                                }
+                            }
+                            Change::Merge(_) => {}
                         }
-                        self.page_lifecycle.replay_access(
-                            slot,
-                            replace,
-                            pages,
-                            now,
-                            |page, valid| {
+                        self.page_lifecycle
+                            .replay_access(slot, change, now, |page, valid| {
                                 if !valid {
                                     future += 1;
                                     invalid.entry(slot).or_default().insert(page);
                                 } else if let Some(invalid) = invalid.get_mut(&slot) {
                                     invalid.remove(&page);
                                 }
-                            },
-                        );
+                            });
                     }
                 },
             );
             let mut rewrite = invalid.values().any(|pages| !pages.is_empty());
             let mut corrupt = false;
             let mut reset = false;
-            let legacy = recovered.as_ref().is_ok_and(Option::is_none) && !paged.journaled();
+            let sidecars = recovered.as_ref().is_ok_and(Option::is_none) && !paged.journaled();
+            let mut legacy = None;
             let mut journal = match recovered {
                 Ok(Some(recovery)) => {
                     corrupt = recovery.corrupt;
                     reset = corrupt;
                     rewrite |= recovery.journal.full;
+                    legacy = recovery.legacy;
                     recovery.journal
                 }
                 Ok(None) => {
@@ -295,13 +308,16 @@ impl WorkerRuntime {
                 }
             };
             for slot in slots {
-                let (resident, missing) = if legacy {
+                let (resident, missing) = if sidecars || legacy.is_some() {
                     let Some(state) = self.page_lifecycle.recovery_block(slot) else {
                         continue;
                     };
                     let id = state.id.materialize();
-                    let recovered =
-                        PageAccessStore::load(&paged.dir_for(&id), &id, paged.page_size(), now);
+                    let recovered = if let Some(records) = legacy.as_mut() {
+                        records.remove(&id).unwrap_or_default()
+                    } else {
+                        PageAccessStore::load(&paged.dir_for(&id), &id, paged.page_size(), now)
+                    };
                     let (resident, missing) = state.restore_ages(&recovered.records);
                     if recovered.corrupt {
                         self.page_gc_metrics.corrupt.add(resident);
@@ -895,8 +911,8 @@ impl WorkerRuntime {
         while work.next().await.is_some() {}
     }
 
-    /// Explicitly checkpoint every dirty shard. Background work advances one
-    /// shard per tick so syncs are spread over the checkpoint interval.
+    /// Attempt a checkpoint of all pending shards. An overlapping checkpoint
+    /// owner causes an empty report. The scheduler advances one shard per tick.
     pub async fn checkpoint_access_times(&self) -> CheckpointReport {
         self.checkpoint_shards(true, Flush::Periodic(None)).await
     }
@@ -911,17 +927,22 @@ impl WorkerRuntime {
             .await;
     }
 
+    #[cfg(test)]
     pub(super) async fn checkpoint_pages_on_shutdown(
         &self,
         deadline: tokio::time::Instant,
         bytes: usize,
     ) -> usize {
-        self.checkpoint_shards(true, Flush::Shutdown { deadline, bytes })
+        self.flush_shutdown_access(&Flush::shutdown(deadline, bytes))
             .await
             .bytes as usize
     }
 
-    async fn checkpoint_shards(&self, all: bool, mut flush: Flush) -> CheckpointReport {
+    pub(super) async fn flush_shutdown_access(&self, flush: &Flush) -> CheckpointReport {
+        self.checkpoint_shards(true, flush.clone()).await
+    }
+
+    async fn checkpoint_shards(&self, all: bool, flush: Flush) -> CheckpointReport {
         if self.paged.is_none() || !self.page_lifecycle.tracks_access() {
             return CheckpointReport::default();
         }
@@ -935,6 +956,11 @@ impl WorkerRuntime {
             if all {
                 cursor.inventory = None;
             }
+            let budget = runtime.background_budget.as_deref().unwrap_or_else(|| {
+                runtime.fallback_access_budget.get_or_init(|| {
+                    crate::background::BackgroundBudget::new(&WorkerConfig::default())
+                })
+            });
             for step in 0..if all { SHARDS } else { 1 } {
                 if flush.check().is_err() || flush.byte_limit() == 0 {
                     break;
@@ -943,10 +969,7 @@ impl WorkerRuntime {
                 cursor.shard = (shard + 1) % SHARDS;
                 let remaining = if all { SHARDS - step } else { SHARDS - shard };
                 let mut bytes = 0;
-                let result = runtime.checkpoint_shard(shard, remaining, &mut cursor.inventory, &flush, &mut bytes).await;
-                if let Flush::Shutdown { bytes: remaining, .. } = &mut flush {
-                    *remaining = remaining.saturating_sub(bytes);
-                }
+                let result = runtime.checkpoint_shard(shard, remaining, &mut cursor.inventory, &flush, budget, &mut bytes).await;
                 report.bytes += bytes as u64;
                 if bytes > 0 {
                     runtime.page_gc_metrics.checkpoint_bytes.add(bytes as u64);
@@ -967,7 +990,7 @@ impl WorkerRuntime {
             if all || cursor.shard == 0 {
                 cursor.inventory = None;
                 if matches!(flush, Flush::Periodic(_)) && flush.check().is_ok() {
-                    runtime.refresh_checkpoint_metrics().await;
+                    runtime.refresh_checkpoint_metrics(&flush).await;
                 }
             }
             report
@@ -980,13 +1003,23 @@ impl WorkerRuntime {
         remaining: usize,
         inventory: &mut Option<CheckpointInventory>,
         flush: &Flush,
+        budget: &crate::background::BackgroundBudget,
         bytes: &mut usize,
     ) -> anyhow::Result<usize> {
         let paged = self.paged.as_ref().expect("paged access tracking");
         let life = &self.page_lifecycle;
         let gate = life.checkpoint_gate(shard);
         let mut journal = flush.wait(gate.lock()).await?;
-        let mut cut = life.checkpoint_cut(shard, flush.is_shutdown())?;
+        let mut cut = match life.checkpoint_cut(shard, true) {
+            Ok(cut) => cut,
+            Err(_) if !flush.nonblocking_preparation() => {
+                let life = life.clone();
+                flush
+                    .blocking(false, move || life.checkpoint_cut(shard, false))
+                    .await?
+            }
+            Err(error) => return Err(error.into()),
+        };
         if !cut.dirty {
             if let Some(inventory) = inventory {
                 inventory.take_shard(shard);
@@ -1002,18 +1035,22 @@ impl WorkerRuntime {
             cut.snapshot_required || journal.compact()
         };
         if full && inventory.is_none() {
-            let worker = self.clone();
-            let flush = flush.clone();
+            #[cfg(test)]
+            BEFORE_ACCESS_INVENTORY.with(|probe| {
+                if let Some(probe) = probe.take() {
+                    probe();
+                }
+            });
+            let life = life.clone();
+            let preparation = flush.clone();
             *inventory = Some(
-                tokio::task::spawn_blocking(move || {
-                    CheckpointInventory::gather_interruptible(
-                        &worker.page_lifecycle,
-                        shard,
-                        remaining,
-                        || flush.check(),
-                    )
-                })
-                .await??,
+                flush
+                    .blocking(false, move || {
+                        CheckpointInventory::gather_interruptible(&life, shard, remaining, || {
+                            preparation.check()
+                        })
+                    })
+                    .await?,
             );
         }
         let slots = inventory
@@ -1022,7 +1059,13 @@ impl WorkerRuntime {
             .unwrap_or_default();
         if full {
             // New members missed by inventory also appear in the dirty walk.
-            cut = life.checkpoint_cut(shard, false)?;
+            let life = life.clone();
+            let nonblocking = flush.nonblocking_preparation();
+            cut = flush
+                .blocking(true, move || {
+                    life.start_checkpoint_snapshot(shard, nonblocking)
+                })
+                .await?;
         }
         let mut scan = CheckpointScan {
             shard,
@@ -1045,32 +1088,58 @@ impl WorkerRuntime {
             &mut journal,
             full,
             flush,
-            self.background_budget.as_deref(),
+            Some(budget),
             self.background_io_slots(),
         )
         .await?;
         let result = async {
-            if full {
-                life.begin_checkpoint_snapshot(shard);
-            } else {
+            if !full {
                 loop {
-                    let removed = life.checkpoint_tombstones(
-                        shard,
-                        cut.membership,
-                        writer.frame_capacity() / GROUP_HEADER,
-                        flush.is_shutdown(),
-                    )?;
-                    let Some(&(through, _)) = removed.last() else {
-                        break;
+                    let capacity = writer.frame_capacity() / GROUP_HEADER;
+                    let nonblocking = flush.nonblocking_preparation();
+                    let removed = if nonblocking {
+                        life.checkpoint_tombstones(shard, cut.membership, capacity, true)?
+                    } else {
+                        let life = life.clone();
+                        flush
+                            .blocking(false, move || {
+                                life.checkpoint_tombstones(shard, cut.membership, capacity, false)
+                            })
+                            .await?
                     };
-                    for (_, address) in removed {
-                        writer.push_tombstone(address).await?;
+                    let mut capacity = writer.frame_capacity();
+                    let mut through = None;
+                    for (revision, removal) in removed {
+                        let size = if removal.page.is_some() {
+                            MAX_REMOVAL_BYTES
+                        } else {
+                            GROUP_HEADER
+                        };
+                        let Some(left) = capacity.checked_sub(size) else {
+                            if through.is_none() {
+                                return Err(
+                                    std::io::Error::from(std::io::ErrorKind::Interrupted).into()
+                                );
+                            }
+                            break;
+                        };
+                        capacity = left;
+                        writer.push_tombstone(removal.address, removal.page).await?;
+                        through = Some(revision);
                     }
+                    let Some(through) = through else { break };
                     writer.flush_frame().await?;
-                    if flush.is_shutdown() {
-                        flush.check()?;
+                    flush.check()?;
+                    if nonblocking {
+                        life.acknowledge_tombstones(shard, through, true)?;
+                    } else {
+                        let life = life.clone();
+                        flush
+                            .blocking(true, move || {
+                                life.acknowledge_tombstones(shard, through, false)
+                            })
+                            .await?;
                     }
-                    life.acknowledge_tombstones(shard, through, flush.is_shutdown())?;
                 }
             }
 
@@ -1081,26 +1150,20 @@ impl WorkerRuntime {
                 if capacity < MIN_PAGE_GROUP {
                     return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
                 }
-                let worker = self.clone();
-                let sample_flush = flush.clone();
-                let mut sample = tokio::task::spawn_blocking(move || {
-                    let (frame, done) =
-                        scan.sample(&worker.page_lifecycle, &sample_flush, capacity)?;
-                    Ok::<_, std::io::Error>((scan, frame, done))
-                });
-                // Shutdown samples only read ages. A timed-out sample can
-                // exit independently, and an unstarted sample can be aborted.
-                let (next_scan, frame, done) = if flush.is_shutdown() {
-                    match flush.wait(&mut sample).await {
-                        Ok(result) => result??,
-                        Err(error) => {
-                            sample.abort();
-                            return Err(error.into());
-                        }
+                #[cfg(test)]
+                BEFORE_ACCESS_SAMPLE.with(|probe| {
+                    if let Some(probe) = probe.take() {
+                        probe();
                     }
-                } else {
-                    sample.await??
-                };
+                });
+                let life_owned = life.clone();
+                let sample_flush = flush.clone();
+                let (next_scan, frame, done) = flush
+                    .blocking(full, move || {
+                        let (frame, done) = scan.sample(&life_owned, &sample_flush, capacity)?;
+                        Ok((scan, frame, done))
+                    })
+                    .await?;
                 scan = next_scan;
                 for chunk in &frame.chunks {
                     writer
@@ -1121,10 +1184,12 @@ impl WorkerRuntime {
                     } else {
                         let life = life.clone();
                         let flush = flush.clone();
-                        tokio::task::spawn_blocking(move || {
-                            frame.acknowledge(&life, cut.membership, &flush)
-                        })
-                        .await??;
+                        let preparation = flush.clone();
+                        flush
+                            .blocking(true, move || {
+                                frame.acknowledge(&life, cut.membership, &preparation)
+                            })
+                            .await?;
                     }
                 }
                 if done {
@@ -1132,12 +1197,27 @@ impl WorkerRuntime {
                 }
             }
             if full {
-                life.verify_snapshot_cut(shard, cut.membership)?;
+                #[cfg(test)]
+                BEFORE_ACCESS_SNAPSHOT_PUBLISH.with(|probe| {
+                    if let Some(probe) = probe.take() {
+                        probe();
+                    }
+                });
+                let life = life.clone();
+                flush
+                    .blocking(false, move || {
+                        life.verify_snapshot_cut(shard, cut.membership)
+                    })
+                    .await?;
             }
             writer.finish(&mut journal).await?;
             if full {
                 let life = self.page_lifecycle.clone();
-                tokio::task::spawn_blocking(move || life.finish_checkpoint_snapshot(shard, cut))
+                flush
+                    .blocking(true, move || {
+                        life.finish_checkpoint_snapshot(shard, cut);
+                        Ok(())
+                    })
                     .await?;
             }
             Ok(blocks)
@@ -1148,11 +1228,32 @@ impl WorkerRuntime {
         result
     }
 
-    async fn refresh_checkpoint_metrics(&self) {
-        let (remaining, since) = self.page_lifecycle.dirty_summary();
-        let oldest = since.map_or(0, |since| self.page_clock.now().saturating_sub(since));
-        self.page_gc_metrics.dirty_blocks.set(remaining as f64);
-        self.page_gc_metrics.dirty_age.set(oldest as f64 / 1000.0);
+    async fn refresh_checkpoint_metrics(&self, flush: &Flush) {
+        let life = self.page_lifecycle.clone();
+        let Ok(backlog) = flush
+            .blocking(false, move || Ok(life.checkpoint_backlog()))
+            .await
+        else {
+            return;
+        };
+        let oldest_dirty = backlog
+            .oldest_dirty
+            .map_or(0, |since| self.page_clock.now().saturating_sub(since));
+        let oldest_structural = backlog
+            .oldest_structural
+            .map_or(0.0, |since| since.elapsed().as_secs_f64());
+        self.page_gc_metrics
+            .dirty_blocks
+            .set(backlog.dirty_blocks as f64);
+        self.page_gc_metrics
+            .pending_deletions
+            .set(backlog.pending_deletions as f64);
+        self.page_gc_metrics
+            .pending_rebuilds
+            .set(backlog.pending_rebuilds as f64);
+        self.page_gc_metrics
+            .dirty_age
+            .set((oldest_dirty as f64 / 1000.0).max(oldest_structural));
     }
 }
 
@@ -1557,7 +1658,11 @@ mod tests {
         assert_eq!(state.last_access(2), Some(now + 1));
         let candidate = state.candidate(PageIndex(0)).unwrap();
         assert!(worker.evict_page_candidate(candidate, 2).await.is_some());
-        assert_eq!(worker.checkpoint_access_times().await.blocks, 1);
+        let deletion = worker.checkpoint_access_times().await;
+        assert_eq!(
+            (deletion.blocks, deletion.bytes, deletion.failures),
+            (0, 27, 0)
+        );
         assert_eq!(state.page_keys(), vec![2]);
         let candidate = state.candidate(PageIndex(2)).unwrap();
         assert!(worker.evict_page_candidate(candidate, 2).await.is_some());

@@ -21,7 +21,10 @@ async fn write(
         Writer::open(dir, SIZE, state, full, &Flush::Periodic(None), None, &slots).await?;
     let result = async {
         for &(address, replace, pages) in groups {
-            writer.push(address, replace, pages).await?;
+            if replace && !full {
+                writer.push_tombstone(address, None).await?;
+            }
+            writer.push_ages(address, pages).await?;
         }
         writer.finish(state).await
     }
@@ -199,7 +202,7 @@ fn recovery_keeps_io_errors_distinct_from_invalid_format() {
     let dir = root.path();
     let snapshot = dir.join(FILE_NAME);
     std::fs::create_dir(&snapshot).unwrap();
-    assert!(recover(dir, SHARD, SIZE, |_, _, _| {}).is_err());
+    assert!(recover(dir, SHARD, SIZE, 200, |_, _| {}).is_err());
     std::fs::remove_dir(&snapshot).unwrap();
     File::create(&snapshot)
         .unwrap()
@@ -228,17 +231,18 @@ async fn snapshot_streams_through_the_former_shard_size_limit() {
     let pages: Vec<_> = (0..4096).map(|page| (page, 100)).collect();
     let blocks = (64 << 20) / (pages.len() * PAGE_BYTES) + 1;
     for seq in 1..=blocks {
-        writer
-            .push(address(seq as u64), false, &pages)
-            .await
-            .unwrap();
+        writer.push_ages(address(seq as u64), &pages).await.unwrap();
     }
     writer.finish(&mut state).await.unwrap();
     assert!(state.snapshot_bytes > 64 << 20);
     let mut restored = 0;
-    let replayed = recover(dir, SHARD, SIZE, |_, _, pages| restored += pages.len())
-        .unwrap()
-        .unwrap();
+    let replayed = recover(dir, SHARD, SIZE, 200, |_, change| {
+        if let Change::Merge(pages) = change {
+            restored += pages.len();
+        }
+    })
+    .unwrap()
+    .unwrap();
     assert!(!replayed.corrupt);
     assert_eq!(restored, blocks * pages.len());
 }

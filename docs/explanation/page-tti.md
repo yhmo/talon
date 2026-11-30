@@ -139,7 +139,7 @@ paged/
 每个 frame 最多 64 KiB，带长度和 XXH3-64 校验和。frame 中按块地址组织
 `(u32 page, u64 last_access_ms)`。catalog store 使用持久化的 DiskId，独立 store 使用
 目录哈希。快照按 frame 流式写入，最后以空 frame 封存。日志中每个完整 frame 可独立重放，
-包含已知时间的稀疏更新或块墓碑。未编码的 page 保留此前的时间。
+包含已知时间的稀疏更新、单页墓碑或整块墓碑。未编码且未删除的 page 保留此前的时间。
 
 恢复先验证快照，再顺序应用同一 generation 的日志。快照损坏时丢弃该快照的时间；
 日志损坏或尾帧中断时保留已验证的前缀，安排周期快照修复。未来时间使对应 page
@@ -162,16 +162,17 @@ paged/
 写入使用共享 `background_io_max_mb_per_sec` 预算，默认 8 MB/s（十进制）。
 实际全轮耗时可能因磁盘、数据规模和调度超过配置周期。
 
-增量 checkpoint 按 dirty 摘要定位 block，分批采样其脏 page。新增 page 的已知时间可以
-追加，缺少时间的 page 可以省略。每个 frame 文件同步后才确认采样值，并发访问推进的
-时间继续保留为脏数据。先同步退役块的墓碑，再写同地址复用块的时间。块内 page 删除、
-墓碑积压超限及格式修复留给周期快照。快照或增量采样均在磁盘 I/O 前释放索引锁。
+增量 checkpoint 按 dirty 摘要定位 block。采样可能遍历所选 block 的所有驻留 page，
+写入只编码有变化的已知时间和删除记录。每个 frame 文件同步后才确认采样值，并发推进的
+时间和后续删除继续保留。先同步页或块的删除记录，再写同地址回填的时间。墓碑积压
+超限及格式修复留给周期快照。快照或增量采样均在磁盘 I/O 前释放索引锁。
 
 首次保存和日志达到 `max(1 MiB, ceil(基线大小 / 2))` 后的下一次周期保存构建新基线。
 快照写入临时文件，封存并同步后原子替换，随后同步目录并发布同 generation 的空日志。
 重启时若看到已替换的快照和旧日志，先同步快照目录，再替换旧日志并同步目录。
-发布失败或采样期间成员发生变化时保留分片重试标记。周期重试重新采样分片的有效时间。
-调用者取消后，Worker 继续持有在途发布的所有权。
+发布失败或采样后发生新的积压溢出时，保留分片重试标记。一般删除只影响其块地址，
+较新的删除记录在本次快照发布后继续待保存。调用者取消后，Worker 继续持有在途发布
+的所有权。显式调用 `checkpoint_access_times` 遇到已有 checkpoint 在运行时会返回空报告。
 
 保存周期不是误差上限。失败或积压会增加未保存窗口；一次丢失的访问就可能让
 恢复的时间比实际时间老很多。允许这类提前回收，后续访问重新回源。
@@ -231,13 +232,17 @@ Worker 实际 Ready 并成功读取已有缓存，并覆盖异常退出恢复、
   不等待清空才接收请求。临时访问文件不作为有效 checkpoint；上述残留扫描会在启动时
   尝试一整轮，失败的路径留给后台重试。
 - 正常退出停止后台调度并等待在途 mutation。各 namespace 共享 1 秒的访问时间保存窗口，
-  paged store 共享 16 MiB 追加预算。关停只追加已有有效基线的稀疏变更和墓碑，锁有争用
-  或需要重建快照的分片留待周期保存。重启从最近的有效快照和日志前缀恢复。
+  paged store 共享 16 MiB 追加预算。提交的文件头和 frame 均消耗预算，写入失败也计入。
+  关停只追加已有有效基线的稀疏变更和墓碑，锁有争用或需要重建快照的分片留待周期保存。
+  已提交的 I/O 可以在窗口结束后完成。重启从最近的有效快照和日志前缀恢复。
 - 同磁盘重启/failback 保留已保存年龄，incarnation、注册和 placement 变化不续期。
 - 新磁盘/其他 Worker 使用自己的缓存状态，miss 按现有路径回源；没有访问时间广播。
 - Coordinator 断连或后端暂不可用不暂停 TTI。后端不可用时，失去的缓存无法保证立即回填。
 - 开启 TTI 后，没有有效访问记录的旧 page 可进入回收。
-- 回滚旧版后再升级，访问时间按可读的最近 checkpoint 恢复。
+- 升级时读取 `TLNSHR02` 的快照及同 generation 的 `TLNPAL01` 日志，也读取无日志的
+  `TLNSHR01` 快照。恢复只应用到现有驻留 page，由周期 checkpoint 改写为紧凑格式。
+- 紧凑格式发布后回滚到旧版，旧版仍可按 catalog 恢复缓存，但会丢失紧凑格式中的访问
+  时间。启用 TTI 时这些 page 可能提前回收。回滚前应将这一影响纳入发布计划。
 - 当前服务使用首个 cache dir，本功能不新增多磁盘调度。
 
 <a id="diagnostics"></a>
@@ -250,7 +255,9 @@ Worker 实际 Ready 并成功读取已有缓存，并覆盖异常退出恢复、
 - `tti_seconds`：配置的空闲过期时长；`0` 表示关闭按空闲时间回收。
 - `gc_reclaimed_total`、`gc_reclaimed_bytes_total`：成功回收；`reason=tti|capacity|superseded|backend_deleted|ownership`；`ownership` 来自stale GC 中的[归属清理任务](ownership-gc.md)。
 - `gc_delete_errors_total`、`gc_pending_retries`：删除故障和最近完整扫描看到的重试量。
-- `access_dirty_blocks`、`access_oldest_dirty_seconds`：从 dirty block 摘要统计待保存的 page 访问。
+- `access_dirty_blocks`：待保存的访问时间涉及的 block 数。
+- `access_pending_deletions`、`access_pending_rebuild_shards`：待保存的页或块删除记录数，
+  以及待重建基线的分片数。`access_oldest_dirty_seconds` 覆盖访问时间、删除和重建。
 - `access_checkpoint_bytes_total`、`access_checkpoint_errors_total`、
   `access_checkpoint_timestamp_seconds`：保存流量、失败和最近成功时间。
 - `access_recovery_missing_total`、`access_recovery_corrupt_total`、

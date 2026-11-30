@@ -1062,12 +1062,19 @@ async fn catalog_page_pins_survive_row_moves_and_ignore_reused_slots() {
     assert_eq!(lifecycle.dirty_summary(), (0, None));
     let (_, membership, changed) = lifecycle.checkpoint_start(shard);
     assert!(changed);
+    let removals = lifecycle
+        .checkpoint_tombstones(shard, membership, usize::MAX, false)
+        .unwrap();
+    let &(revision, last) = removals.last().unwrap();
+    assert_eq!(revision, membership);
     assert_eq!(
-        lifecycle
-            .checkpoint_tombstones(shard, membership, 1, false)
-            .unwrap(),
-        [(membership, crate::page_access_shard::Address::Catalog(disk))]
+        last.address,
+        crate::page_access_shard::Address::Catalog(disk)
     );
+    assert_eq!(last.page, None);
+    assert!(removals
+        .iter()
+        .any(|(_, removal)| { removal.address == last.address && removal.page == Some(0) }));
     paged
         .commit_page(&id, PageIndex(2), 16, body)
         .await

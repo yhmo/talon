@@ -494,7 +494,7 @@ impl Directory {
                                         if state.retry_pending() {
                                             self.page_work.cancel_retry(slot, page);
                                         }
-                                        self.page_work.require_snapshot(key);
+                                        self.page_work.record_page_removal(key, row.disk_id, page);
                                     }
                                 }
                             }

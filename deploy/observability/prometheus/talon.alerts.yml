@@ -173,7 +173,11 @@ groups:
         expr: |
           (talon_worker_page_access_oldest_dirty_seconds > 3 * talon_worker_page_access_checkpoint_interval_seconds)
           or (
-            (talon_worker_page_access_dirty_blocks > 0)
+            (
+              (talon_worker_page_access_dirty_blocks > 0)
+              or (talon_worker_page_access_pending_deletions > 0)
+              or (talon_worker_page_access_pending_rebuild_shards > 0)
+            )
             and (
               ((time() - talon_worker_page_access_checkpoint_timestamp_seconds > 3 * talon_worker_page_access_checkpoint_interval_seconds) and (talon_worker_page_access_checkpoint_timestamp_seconds > 0))
               or ((talon_worker_process_uptime_seconds > ignoring(namespace) group_right() (3 * talon_worker_page_access_checkpoint_interval_seconds)) and (talon_worker_page_access_checkpoint_timestamp_seconds == 0))
