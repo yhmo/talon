@@ -93,33 +93,21 @@ pub(crate) enum Flush {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Preparation<'a> {
+pub(crate) enum Preparation {
     Wait,
-    UntilStop(&'a watch::Receiver<bool>),
     Try,
 }
 
-impl Preparation<'_> {
+impl Preparation {
     pub fn lock<T>(
         self,
-        try_lock: impl Fn() -> TryLockResult<T>,
+        try_lock: impl FnOnce() -> TryLockResult<T>,
         lock: impl FnOnce() -> LockResult<T>,
     ) -> io::Result<T> {
         match self {
             Self::Wait => Ok(lock().unwrap()),
             Self::Try => crate::runtime::uncontended(try_lock())
                 .ok_or_else(|| io::ErrorKind::Interrupted.into()),
-            Self::UntilStop(stop) => loop {
-                if stopped(stop) {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                if let Some(guard) = crate::runtime::uncontended(try_lock()) {
-                    return Ok(guard);
-                }
-                // std locks have no timed acquisition. Only the blocking
-                // worker waits here, so stop can drain a started preparation.
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            },
         }
     }
 }
@@ -154,10 +142,9 @@ impl Flush {
         }
     }
 
-    pub fn preparation(&self) -> Preparation<'_> {
+    pub fn preparation(&self) -> Preparation {
         match self {
-            Self::Periodic(None) => Preparation::Wait,
-            Self::Periodic(Some(stop)) => Preparation::UntilStop(stop),
+            Self::Periodic(_) => Preparation::Wait,
             Self::Shutdown { .. } => Preparation::Try,
         }
     }
@@ -184,11 +171,10 @@ impl Flush {
         }
     }
 
-    // A caller can discard queued work on stop. Once a mutable closure
-    // claims the work, its owner waits for it to finish.
+    // Stop discards queued work. Once the closure starts, join it through
+    // its current lock acquisition or owned I/O.
     pub async fn blocking<T: Send + 'static>(
         &self,
-        mutable: bool,
         work: impl FnOnce(&Flush) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         self.check()?;
@@ -210,11 +196,11 @@ impl Flush {
                 // Drop queued captures now, even if the pool has no free
                 // thread to observe the abort and reclaim the task.
                 let queued = pending.lock().unwrap().take();
-                if mutable && queued.is_none() {
-                    task.await?
-                } else {
+                if queued.is_some() {
                     task.abort();
                     Err(error)
+                } else {
+                    task.await?
                 }
             }
         }
@@ -573,7 +559,7 @@ impl<'a> Writer<'a> {
             #[cfg(test)]
             let after_create = AFTER_TEMP_CREATE.with(|probe| probe.take());
             let (id, file, path) = mode
-                .blocking(true, move |flush| {
+                .blocking(move |flush| {
                     let _io = io;
                     let id = next_generation(&root.join(LOG_NAME), generation)?;
                     flush.check()?;

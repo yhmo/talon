@@ -949,7 +949,7 @@ impl WorkerRuntime {
     }
 
     async fn checkpoint_shards(&self, all: bool, flush: Flush) -> CheckpointReport {
-        if self.paged.is_none() || !self.page_lifecycle.tracks_access() {
+        if self.paged.is_none() || !self.page_lifecycle.tracks_access() || flush.check().is_err() {
             return CheckpointReport::default();
         }
         let Ok(mut cursor) = self.page_checkpoint.clone().try_lock_owned() else {
@@ -1016,17 +1016,13 @@ impl WorkerRuntime {
         let life = &self.page_lifecycle;
         let gate = life.checkpoint_gate(shard);
         let mut journal = flush.wait(gate.lock()).await?;
-        let mut cut = match life.checkpoint_cut(shard, Preparation::Try) {
-            Ok(cut) => cut,
-            Err(_) if !flush.is_shutdown() => {
-                let life = life.clone();
-                flush
-                    .blocking(false, move |flush| {
-                        life.checkpoint_cut(shard, flush.preparation())
-                    })
-                    .await?
-            }
-            Err(error) => return Err(error.into()),
+        let mut cut = if flush.is_shutdown() {
+            life.checkpoint_cut(shard, Preparation::Try)?
+        } else {
+            let life = life.clone();
+            flush
+                .blocking(move |flush| life.checkpoint_cut(shard, flush.preparation()))
+                .await?
         };
         if !cut.dirty {
             if let Some(inventory) = inventory {
@@ -1052,7 +1048,7 @@ impl WorkerRuntime {
             let life = life.clone();
             *inventory = Some(
                 flush
-                    .blocking(false, move |flush| {
+                    .blocking(move |flush| {
                         CheckpointInventory::gather_interruptible(&life, shard, remaining, flush)
                     })
                     .await?,
@@ -1066,9 +1062,7 @@ impl WorkerRuntime {
             // New members missed by inventory also appear in the dirty walk.
             let life = life.clone();
             cut = flush
-                .blocking(true, move |flush| {
-                    life.start_checkpoint_snapshot(shard, flush.preparation())
-                })
+                .blocking(move |flush| life.start_checkpoint_snapshot(shard, flush.preparation()))
                 .await?;
         }
         let mut scan = CheckpointScan {
@@ -1110,7 +1104,7 @@ impl WorkerRuntime {
                     } else {
                         let life = life.clone();
                         flush
-                            .blocking(false, move |flush| {
+                            .blocking(move |flush| {
                                 life.checkpoint_tombstones(
                                     shard,
                                     cut.membership,
@@ -1148,7 +1142,7 @@ impl WorkerRuntime {
                     } else {
                         let life = life.clone();
                         flush
-                            .blocking(true, move |flush| {
+                            .blocking(move |flush| {
                                 life.acknowledge_tombstones(shard, through, flush.preparation())
                             })
                             .await?;
@@ -1171,7 +1165,7 @@ impl WorkerRuntime {
                 });
                 let life_owned = life.clone();
                 let (next_scan, frame, done) = flush
-                    .blocking(full, move |flush| {
+                    .blocking(move |flush| {
                         let (frame, done) = scan.sample(&life_owned, flush, capacity)?;
                         Ok((scan, frame, done))
                     })
@@ -1199,9 +1193,7 @@ impl WorkerRuntime {
                     } else {
                         let life = life.clone();
                         flush
-                            .blocking(true, move |flush| {
-                                frame.acknowledge(&life, cut.membership, flush)
-                            })
+                            .blocking(move |flush| frame.acknowledge(&life, cut.membership, flush))
                             .await?;
                     }
                 }
@@ -1218,7 +1210,7 @@ impl WorkerRuntime {
                 });
                 let life = life.clone();
                 flush
-                    .blocking(false, move |flush| {
+                    .blocking(move |flush| {
                         life.verify_snapshot_cut(shard, cut.membership, flush.preparation())
                     })
                     .await?;
@@ -1227,7 +1219,7 @@ impl WorkerRuntime {
             if full {
                 let life = self.page_lifecycle.clone();
                 flush
-                    .blocking(true, move |flush| {
+                    .blocking(move |flush| {
                         life.finish_checkpoint_snapshot(shard, cut, flush.preparation())
                     })
                     .await?;
@@ -1243,9 +1235,7 @@ impl WorkerRuntime {
     async fn refresh_checkpoint_metrics(&self, flush: &Flush) {
         let life = self.page_lifecycle.clone();
         let Ok(backlog) = flush
-            .blocking(false, move |flush| {
-                life.checkpoint_backlog_with(flush.preparation())
-            })
+            .blocking(move |flush| life.checkpoint_backlog_with(flush))
             .await
         else {
             return;

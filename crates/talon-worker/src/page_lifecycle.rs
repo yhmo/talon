@@ -1740,7 +1740,7 @@ impl PageLifecycle {
     pub fn checkpoint_cut(
         &self,
         shard: usize,
-        preparation: Preparation<'_>,
+        preparation: Preparation,
     ) -> std::io::Result<CheckpointCut> {
         let capture = |ceiling| Ok(self.checkpoint_state(shard, preparation)?.cut(ceiling));
         self.index.checkpoint_slot_ceiling(preparation, capture)?
@@ -1749,7 +1749,7 @@ impl PageLifecycle {
     fn checkpoint_state(
         &self,
         shard: usize,
-        preparation: Preparation<'_>,
+        preparation: Preparation,
     ) -> std::io::Result<std::sync::MutexGuard<'_, CheckpointShard>> {
         let work = self.index.page_work.shard(shard);
         preparation.lock(|| work.try_lock(), || work.lock())
@@ -1850,7 +1850,7 @@ impl PageLifecycle {
         shard: usize,
         cursor: &mut usize,
         ceiling: usize,
-        preparation: Preparation<'_>,
+        preparation: Preparation,
     ) -> std::io::Result<Vec<usize>> {
         let work = self.checkpoint_state(shard, preparation)?;
         let mut slots = Vec::new();
@@ -1868,7 +1868,7 @@ impl PageLifecycle {
     fn checkpoint_pages<T>(
         &self,
         slot: usize,
-        preparation: Preparation<'_>,
+        preparation: Preparation,
         f: impl FnOnce(&BlockKey, PageSet<'_>) -> std::io::Result<T>,
     ) -> std::io::Result<Option<T>> {
         self.index
@@ -1882,7 +1882,7 @@ impl PageLifecycle {
         slot: usize,
         full: bool,
         membership: u64,
-        preparation: Preparation<'_>,
+        preparation: Preparation,
         max_pages: usize,
     ) -> std::io::Result<Option<(CheckpointSample, CheckpointBatch)>> {
         self.checkpoint_pages(slot, preparation, |id, rows| {
@@ -1915,7 +1915,7 @@ impl PageLifecycle {
         shard: usize,
         membership: u64,
         max_groups: usize,
-        preparation: Preparation<'_>,
+        preparation: Preparation,
     ) -> std::io::Result<Vec<(u64, Removal)>> {
         let work = self.checkpoint_state(shard, preparation)?;
         Ok(work
@@ -1930,7 +1930,7 @@ impl PageLifecycle {
         &self,
         shard: usize,
         through: u64,
-        preparation: Preparation<'_>,
+        preparation: Preparation,
     ) -> std::io::Result<()> {
         self.checkpoint_state(shard, preparation)?
             .retire_removals(through);
@@ -1955,7 +1955,7 @@ impl PageLifecycle {
     pub fn start_checkpoint_snapshot(
         &self,
         shard: usize,
-        preparation: Preparation<'_>,
+        preparation: Preparation,
     ) -> std::io::Result<CheckpointCut> {
         let capture = |ceiling| {
             let mut work = self.checkpoint_state(shard, preparation)?;
@@ -1969,7 +1969,7 @@ impl PageLifecycle {
         &self,
         shard: usize,
         membership: u64,
-        preparation: Preparation<'_>,
+        preparation: Preparation,
     ) -> std::io::Result<()> {
         let work = self.checkpoint_state(shard, preparation)?;
         if work
@@ -1985,7 +1985,7 @@ impl PageLifecycle {
         &self,
         shard: usize,
         cut: CheckpointCut,
-        preparation: Preparation<'_>,
+        preparation: Preparation,
     ) -> std::io::Result<()> {
         let mut work = self.checkpoint_state(shard, preparation)?;
         if work
@@ -2006,13 +2006,12 @@ impl PageLifecycle {
 
     #[cfg(test)]
     pub fn checkpoint_backlog(&self) -> CheckpointBacklog {
-        self.checkpoint_backlog_with(Preparation::Wait).unwrap()
+        self.checkpoint_backlog_with(&Flush::Periodic(None))
+            .unwrap()
     }
 
-    pub fn checkpoint_backlog_with(
-        &self,
-        preparation: Preparation<'_>,
-    ) -> std::io::Result<CheckpointBacklog> {
+    pub fn checkpoint_backlog_with(&self, flush: &Flush) -> std::io::Result<CheckpointBacklog> {
+        let preparation = flush.preparation();
         let mut backlog = CheckpointBacklog::default();
         for shard in self
             .index
@@ -2022,6 +2021,7 @@ impl PageLifecycle {
             .into_iter()
             .flat_map(|shards| shards.iter())
         {
+            flush.check()?;
             let shard = preparation.lock(|| shard.try_lock(), || shard.lock())?;
             for dirty in shard.dirty.values() {
                 backlog.dirty_blocks += dirty.slots.count_ones() as usize;
@@ -2230,7 +2230,7 @@ impl CheckpointSample {
         life: &PageLifecycle,
         full: bool,
         membership: u64,
-        preparation: Preparation<'_>,
+        preparation: Preparation,
         max_pages: usize,
     ) -> std::io::Result<Option<CheckpointBatch>> {
         life.checkpoint_pages(self.slot, preparation, |id, rows| {
@@ -2248,7 +2248,7 @@ impl CheckpointSample {
         life: &PageLifecycle,
         membership: u64,
         records: &[(u32, u64)],
-        preparation: Preparation<'_>,
+        preparation: Preparation,
     ) -> std::io::Result<()> {
         life.checkpoint_pages(self.slot, preparation, |id, rows| {
             if id != &self.block || !self.incarnation.matches(&rows) {

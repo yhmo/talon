@@ -384,7 +384,7 @@ fn with_legacy_pages<T>(
 fn legacy_pages<T>(
     entry: &DirectoryEntry,
     exclusive: bool,
-    preparation: Preparation<'_>,
+    preparation: Preparation,
     f: impl FnOnce(PageSet<'_>) -> T,
 ) -> std::io::Result<Option<T>> {
     let Some(entry) = &entry.resident else {
@@ -533,7 +533,7 @@ impl BlockIndex {
 
     pub(crate) fn checkpoint_slot_ceiling<T>(
         &self,
-        preparation: Preparation<'_>,
+        preparation: Preparation,
         capture: impl FnOnce(usize) -> T,
     ) -> std::io::Result<T> {
         let entries = preparation.lock(|| self.entries.try_read(), || self.entries.read())?;
@@ -1083,6 +1083,11 @@ impl BlockIndex {
         work()
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn try_directory_reader(&self) -> bool {
+        crate::runtime::uncontended(self.entries.try_read()).is_some()
+    }
+
     pub(crate) fn enable_page_ages(&self) {
         let mut entries = self.entries.write().unwrap();
         if self.page_work.tracking() {
@@ -1123,7 +1128,7 @@ impl BlockIndex {
     pub(crate) fn checkpoint_pages<T>(
         &self,
         slot: usize,
-        preparation: Preparation<'_>,
+        preparation: Preparation,
         f: impl FnOnce(&BlockKey, PageSet<'_>) -> T,
     ) -> std::io::Result<Option<T>> {
         if self.catalog {
@@ -1193,7 +1198,7 @@ impl BlockIndex {
         mut cursor: usize,
         ceiling: usize,
         limit: usize,
-        preparation: Preparation<'_>,
+        preparation: Preparation,
         mut visit: impl FnMut(usize, &BlockKey),
     ) -> std::io::Result<(usize, usize)> {
         let entries = preparation.lock(|| self.entries.try_read(), || self.entries.read())?;
