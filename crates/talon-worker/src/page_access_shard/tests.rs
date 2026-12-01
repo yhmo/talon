@@ -151,6 +151,174 @@ fn full_writer_open_cancels_queued_creation_and_joins_started_creation() {
     }
 }
 
+#[test]
+fn append_preparation_discards_queued_directory_sync_and_joins_started_sync() {
+    use std::{sync::mpsc, time::Duration};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    for initialize_log in [false, true] {
+        for queued in [false, true] {
+            rt.block_on(async {
+                let root = tempfile::tempdir().unwrap();
+                let dir = root.path().to_owned();
+                let mut state = JournalState::default();
+                write(&dir, &mut state, true, &[]).await.unwrap();
+                if initialize_log {
+                    std::fs::remove_file(dir.join(LOG_NAME)).unwrap();
+                }
+                let state = load(&dir, SHARD, SIZE, 100).unwrap().journal;
+                let slots = Arc::new(Semaphore::new(1));
+                let (stop, stopped) = watch::channel(false);
+                let (sync_started, entered) = tokio::sync::oneshot::channel();
+                let (release, hold) = mpsc::channel();
+                let blocker = if queued {
+                    let (ready, held) = tokio::sync::oneshot::channel();
+                    let task = tokio::task::spawn_blocking(move || {
+                        ready.send(()).unwrap();
+                        hold.recv_timeout(Duration::from_secs(5)).unwrap();
+                    });
+                    held.await.unwrap();
+                    BEFORE_DIRECTORY_SYNC.with(|probe| {
+                        probe.replace(Some(Box::new(|| sync_started.send(()).unwrap())));
+                    });
+                    Some(task)
+                } else {
+                    BEFORE_DIRECTORY_SYNC.with(|probe| {
+                        probe.replace(Some(Box::new(move || {
+                            sync_started.send(()).unwrap();
+                            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+                        })));
+                    });
+                    None
+                };
+                let writer_slots = slots.clone();
+                let writer_dir = dir.clone();
+                let mut open = tokio::spawn(async move {
+                    let mut state = state;
+                    let mode = Flush::Periodic(Some(stopped));
+                    let result = Writer::open(
+                        &writer_dir,
+                        SIZE,
+                        &mut state,
+                        false,
+                        &mode,
+                        None,
+                        &writer_slots,
+                    )
+                    .await
+                    .and_then(|_| mode.check().map_err(Into::into));
+                    (state, result)
+                });
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while slots.available_permits() != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                let mut entered = Some(entered);
+                if !queued {
+                    entered.take().unwrap().await.unwrap();
+                }
+                stop.send(true).unwrap();
+                let (next, result) = if let Some(blocker) = blocker {
+                    let result = tokio::time::timeout(Duration::from_millis(500), &mut open)
+                        .await
+                        .expect("stop retained queued append preparation")
+                        .unwrap();
+                    assert_eq!(slots.available_permits(), 1);
+                    release.send(()).unwrap();
+                    blocker.await.unwrap();
+                    tokio::task::spawn_blocking(|| {}).await.unwrap();
+                    assert!(
+                        entered.unwrap().await.is_err(),
+                        "queued sync ran after stop"
+                    );
+                    result
+                } else {
+                    assert!(tokio::time::timeout(Duration::from_millis(30), &mut open)
+                        .await
+                        .is_err());
+                    assert!(slots.try_acquire().is_err(), "started sync lost its permit");
+                    release.send(()).unwrap();
+                    open.await.unwrap()
+                };
+                assert_eq!(
+                    result
+                        .unwrap_err()
+                        .downcast_ref::<io::Error>()
+                        .unwrap()
+                        .kind(),
+                    io::ErrorKind::Interrupted
+                );
+                assert_eq!(slots.available_permits(), 1);
+                assert_eq!(next.recovered_log_needs_sync, queued && !initialize_log);
+                assert_eq!(
+                    next.log_bytes,
+                    if initialize_log { 0 } else { HEADER as u64 }
+                );
+                assert_eq!(dir.join(LOG_NAME).exists(), !initialize_log);
+            });
+        }
+    }
+}
+
+#[tokio::test]
+async fn stopping_snapshot_offloads_unlink_and_preserves_the_previous_baseline() {
+    use std::{sync::mpsc, time::Duration};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let key = address(1);
+    let mut state = JournalState::default();
+    write(dir, &mut state, true, &[(key, false, &[(0, 100)])])
+        .await
+        .unwrap();
+    let (stop, stopped) = watch::channel(false);
+    let mode = Flush::Periodic(Some(stopped));
+    let slots = Arc::new(Semaphore::new(1));
+    let mut writer = Writer::open(dir, SIZE, &mut state, true, &mode, None, &slots)
+        .await
+        .unwrap();
+    let tmp = writer.temp.0.as_ref().unwrap().to_path_buf();
+    let (ready, entered) = tokio::sync::oneshot::channel();
+    let (release, held) = mpsc::channel();
+    BEFORE_TEMP_UNLINK.with(|probe| {
+        probe.replace(Some(Box::new(move || {
+            ready.send(std::thread::current().id()).unwrap();
+            held.recv_timeout(Duration::from_secs(5)).unwrap();
+        })));
+    });
+    stop.send(true).unwrap();
+    let error = writer.finish(&mut state).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::Interrupted
+    );
+    drop(writer);
+    let unlink_thread = tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(unlink_thread, std::thread::current().id());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(tmp.exists(), "the timer must fire while unlink is held");
+    let reopened = load(dir, SHARD, SIZE, 200).unwrap();
+    assert_eq!(reopened.records[&key].records[&0], 100);
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while tmp.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn snapshot_and_delta_fit_frames_and_replay_by_disk_incarnation() {
     let dir = tempfile::tempdir().unwrap();

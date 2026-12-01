@@ -173,7 +173,8 @@ paged/
 时间和后续删除继续保留。先同步页或块的删除记录，再写同地址回填的时间。墓碑积压
 超限及格式修复留给周期快照。快照或增量采样均在磁盘 I/O 前释放索引锁。
 
-首次保存和日志达到 `max(1 MiB, ceil(基线大小 / 2))` 后的下一次周期保存构建新基线。
+首次保存构建新基线。日志达到 `max(1 MiB, ceil(基线大小 / 2))` 后，
+下一次有待保存工作的周期 checkpoint 重建基线。
 快照写入临时文件，封存并同步后原子替换，随后同步目录并发布同 generation 的空日志。
 重启时若看到已替换的快照和旧日志，先同步快照目录，再替换旧日志并同步目录。
 发布失败或采样后发生新的积压溢出时，保留分片重试标记。一般删除只影响其块地址，
@@ -267,7 +268,7 @@ Worker 实际 Ready 并成功读取已有缓存，并覆盖异常退出恢复、
 - `access_pending_deletions`、`access_pending_rebuild_shards`：待保存的页或块删除记录数，
   以及待重建基线的分片数。`access_oldest_dirty_seconds` 覆盖访问时间、删除和重建。
 - `access_checkpoint_bytes_total`、`access_checkpoint_errors_total`、
-  `access_checkpoint_timestamp_seconds`：保存流量、失败和最近成功时间。
+  `access_checkpoint_timestamp_seconds`：保存流量、失败和最近一次持久化快照或日志帧的时间。
 - `access_recovery_missing_total`、`access_recovery_corrupt_total`、
   `access_recovery_future_total`：恢复异常。
 - `cleanup_scanned_total`、`cleanup_removed_total`、`cleanup_errors_total`：磁盘残留枚举、

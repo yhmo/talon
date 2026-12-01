@@ -8,7 +8,7 @@ use std::{
     fs::File,
     future::Future,
     hash::{DefaultHasher, Hash, Hasher},
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -16,7 +16,7 @@ use std::{
     },
 };
 use tokio::{
-    io::{AsyncSeekExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     sync::{watch, OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
@@ -510,7 +510,7 @@ fn groups(
 pub(crate) struct Writer<'a> {
     dir: &'a Path,
     file: tokio::fs::File,
-    temp: Option<tempfile::TempPath>,
+    temp: SnapshotTemp,
     start: u64,
     end: u64,
     body: Vec<u8>,
@@ -519,18 +519,41 @@ pub(crate) struct Writer<'a> {
     slots: &'a Arc<Semaphore>,
     page_size: u32,
     generation: u64,
-    initialized: bool,
+    header_written: bool,
     append: bool,
     damaged: bool,
-    published: bool,
+    snapshot_durable: bool,
+}
+
+#[derive(Default)]
+struct SnapshotTemp(Option<tempfile::TempPath>);
+
+impl Drop for SnapshotTemp {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            #[cfg(test)]
+            let before_unlink = BEFORE_TEMP_UNLINK.with(|probe| probe.take());
+            tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(probe) = before_unlink {
+                    probe();
+                }
+                drop(path);
+            });
+        }
+    }
 }
 
 #[cfg(test)]
-type TempCreateProbe = Box<dyn FnOnce() + Send>;
+type BlockingProbe = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
 thread_local! {
-    static AFTER_TEMP_CREATE: std::cell::RefCell<Option<TempCreateProbe>> =
+    static AFTER_TEMP_CREATE: std::cell::RefCell<Option<BlockingProbe>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_TEMP_UNLINK: std::cell::RefCell<Option<BlockingProbe>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_DIRECTORY_SYNC: std::cell::RefCell<Option<BlockingProbe>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -545,7 +568,7 @@ impl<'a> Writer<'a> {
         slots: &'a Arc<Semaphore>,
     ) -> anyhow::Result<Self> {
         let mut generation = state.generation;
-        let mut temp = None;
+        let mut temp = SnapshotTemp::default();
         let mut start = state.log_bytes;
         let initialized = !full && start == 0;
         if initialized && mode.byte_limit() < HEADER {
@@ -569,54 +592,59 @@ impl<'a> Writer<'a> {
                         probe();
                     }
                     flush.check()?;
-                    Ok((id, file, path))
+                    Ok((id, file, SnapshotTemp(Some(path))))
                 })
                 .await?;
             generation = id;
-            temp = Some(path);
+            temp = path;
             start = 0;
             tokio::fs::File::from_std(file)
-        } else {
-            let file = if initialized {
-                // Recovery can observe a snapshot rename before its directory
-                // was synced. Make that snapshot durable before retiring the
-                // previous generation's log.
-                mode.wait(sync_dir(dir, "before_log_directory_sync"))
-                    .await??;
-                mode.admit_write(HEADER)?;
-                // Once publication starts, finish the rename and directory sync.
-                let file = publish_log(dir, page_size, generation).await?;
-                start = HEADER as u64;
-                state.log_bytes = start;
-                file
-            } else {
-                let path = dir.join(LOG_NAME);
-                let opened = mode
-                    .wait(tokio::fs::OpenOptions::new().write(true).open(path))
-                    .await?;
-                let mut file = match opened {
-                    Ok(file) => file,
-                    Err(error) => {
-                        state.full = true;
-                        return Err(error.into());
-                    }
-                };
-                if mode.wait(file.metadata()).await??.len() != start {
-                    state.full = true;
-                    anyhow::bail!("page access log length changed");
-                }
-                mode.wait(file.seek(io::SeekFrom::Start(start))).await??;
-                if state.recovered_log_needs_sync {
-                    // The matching log may survive a process restart after
-                    // rename but before its directory entry became durable.
-                    mode.wait(sync_dir(dir, "recovered_log_directory_sync"))
-                        .await??;
-                    state.recovered_log_needs_sync = false;
-                }
-                file
-            };
+        } else if initialized {
+            // Make the recovered snapshot's directory entry durable before
+            // replacing the previous generation's log.
+            let sync = directory_sync(dir, "before_log_directory_sync");
+            let io = mode
+                .blocking(move |_| {
+                    sync()?;
+                    Ok(io)
+                })
+                .await?;
+            mode.admit_write(HEADER)?;
+            let file = publish_log(dir, page_size, generation).await?;
             drop(io);
+            start = HEADER as u64;
+            state.log_bytes = start;
             file
+        } else {
+            let path = dir.join(LOG_NAME);
+            // A matching log can survive a restart after rename and before
+            // directory sync. An interrupted barrier leaves it pending.
+            let sync = state
+                .recovered_log_needs_sync
+                .then(|| directory_sync(dir, "recovered_log_directory_sync"));
+            let opened = mode
+                .blocking(move |_| {
+                    let _io = io;
+                    let file = match open_append(&path, start) {
+                        Ok(file) => file,
+                        Err(error) => return Ok(Err(error)),
+                    };
+                    if let Some(sync) = sync {
+                        sync()?;
+                    }
+                    Ok(Ok(file))
+                })
+                .await?;
+            match opened {
+                Ok(file) => {
+                    state.recovered_log_needs_sync = false;
+                    tokio::fs::File::from_std(file)
+                }
+                Err(error) => {
+                    state.full = true;
+                    return Err(error.into());
+                }
+            }
         };
         let mut writer = Self {
             dir,
@@ -630,10 +658,10 @@ impl<'a> Writer<'a> {
             slots,
             page_size,
             generation,
-            initialized,
+            header_written: initialized,
             append: !full,
             damaged: false,
-            published: false,
+            snapshot_durable: false,
         };
         if full {
             writer
@@ -770,20 +798,26 @@ impl<'a> Writer<'a> {
 
     pub async fn finish(&mut self, state: &mut JournalState) -> anyhow::Result<()> {
         self.flush_frame().await?;
-        if self.temp.is_some() {
+        if self.temp.0.is_some() {
             self.frame().await?; // Empty frame seals the snapshot.
             let _io = self.mode.grant(self.budget, self.slots, HEADER).await?;
             #[cfg(test)]
             crate::page_access_store::checkpoint_fault("file_sync")?;
             self.file.sync_all().await?;
-            let path = self.temp.take().expect("snapshot temp");
+            self.mode.admit_write(HEADER)?;
             #[cfg(test)]
             crate::page_access_store::checkpoint_fault("rename")?;
+            let path = self.temp.0.take().expect("snapshot temp");
             let target = self.dir.join(FILE_NAME);
-            tokio::task::spawn_blocking(move || path.persist(target)).await??;
-            sync_dir(self.dir, "directory_sync").await?;
-            self.mode.admit_write(HEADER)?;
+            let sync = directory_sync(self.dir, "directory_sync");
+            tokio::task::spawn_blocking(move || {
+                path.persist(target).map_err(|error| error.error)?;
+                sync()
+            })
+            .await??;
+            self.snapshot_durable = true;
             publish_log(self.dir, self.page_size, self.generation).await?;
+            self.header_written = true;
             *state = JournalState {
                 generation: self.generation,
                 snapshot_bytes: self.end,
@@ -791,19 +825,23 @@ impl<'a> Writer<'a> {
                 full: false,
                 recovered_log_needs_sync: false,
             };
-            self.published = true;
         }
         Ok(())
     }
 
     pub fn written(&self) -> usize {
-        if self.append {
-            (self.end - self.start) as usize + if self.initialized { HEADER } else { 0 }
-        } else if self.published {
-            self.end as usize + HEADER
+        let frames = if self.append {
+            (self.end - self.start) as usize
+        } else if self.snapshot_durable {
+            self.end as usize
         } else {
             0
-        }
+        };
+        frames + if self.header_written { HEADER } else { 0 }
+    }
+
+    pub fn made_progress(&self) -> bool {
+        self.snapshot_durable || (self.append && self.end > self.start)
     }
 
     pub fn record_progress(&self, state: &mut JournalState) {
@@ -821,11 +859,41 @@ fn temporary(dir: &Path) -> io::Result<(File, tempfile::TempPath)> {
         .map(|temp| temp.into_parts())
 }
 
-async fn sync_dir(dir: &Path, _stage: &'static str) -> anyhow::Result<()> {
+fn open_append(path: &Path, start: u64) -> io::Result<File> {
+    let mut file = File::options().write(true).open(path)?;
+    if file.metadata()?.len() != start {
+        return Err(io::Error::other("page access log length changed"));
+    }
+    file.seek(io::SeekFrom::Start(start))?;
+    Ok(file)
+}
+
+fn directory_sync(
+    dir: &Path,
+    _stage: &'static str,
+) -> impl FnOnce() -> io::Result<()> + Send + 'static {
+    let dir = dir.to_owned();
     #[cfg(test)]
-    crate::page_access_store::checkpoint_fault(_stage)?;
-    tokio::fs::File::open(dir).await?.sync_all().await?;
-    Ok(())
+    let injected =
+        crate::page_access_store::FAIL_CHECKPOINT.with(|fault| fault.get() == Some(_stage));
+    #[cfg(test)]
+    let probe = BEFORE_DIRECTORY_SYNC.with(|probe| probe.take());
+    move || {
+        let directory = File::open(dir)?;
+        #[cfg(test)]
+        {
+            if let Some(probe) = probe {
+                probe();
+            }
+            crate::page_access_store::crash_barrier(_stage)?;
+            if injected {
+                return Err(io::Error::other(format!(
+                    "injected checkpoint {_stage} failure"
+                )));
+            }
+        }
+        directory.sync_all()
+    }
 }
 
 /// A new header is published only after the corresponding snapshot is durable.
@@ -835,15 +903,17 @@ async fn publish_log(
     generation: u64,
 ) -> anyhow::Result<tokio::fs::File> {
     let root = dir.to_owned();
+    let sync = directory_sync(dir, "after_log_rename");
     let file = tokio::task::spawn_blocking(move || {
         let (mut file, temp) = temporary(&root)?;
-        std::io::Write::write_all(&mut file, &header(LOG_MAGIC, page_size, generation))?;
+        file.write_all(&header(LOG_MAGIC, page_size, generation))?;
         file.sync_all()?;
-        temp.persist(root.join(LOG_NAME))?;
-        Ok::<_, anyhow::Error>(file)
+        temp.persist(root.join(LOG_NAME))
+            .map_err(|error| error.error)?;
+        sync()?;
+        Ok::<_, io::Error>(file)
     })
     .await??;
-    sync_dir(dir, "after_log_rename").await?;
     Ok(tokio::fs::File::from_std(file))
 }
 

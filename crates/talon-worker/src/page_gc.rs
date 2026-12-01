@@ -196,7 +196,7 @@ impl PageGcMetrics {
             pending_rebuilds: g("talon_worker_page_access_pending_rebuild_shards", "Shards awaiting a full access snapshot."),
             checkpoint_bytes: c("talon_worker_page_access_checkpoint_bytes_total", "Access metadata bytes checkpointed."),
             checkpoint_errors: c("talon_worker_page_access_checkpoint_errors_total", "Failed access checkpoints."),
-            checkpoint_at: g("talon_worker_page_access_checkpoint_timestamp_seconds", "Last successful access checkpoint Unix timestamp."),
+            checkpoint_at: g("talon_worker_page_access_checkpoint_timestamp_seconds", "Unix timestamp of the last durable access snapshot or journal frame."),
             missing: c("talon_worker_page_access_recovery_missing_total", "Recovered pages without a valid access record."),
             corrupt: c("talon_worker_page_access_recovery_corrupt_total", "Pages in corrupt access checkpoints."),
             future: c("talon_worker_page_access_recovery_future_total", "Future access records rejected on recovery."),
