@@ -22,6 +22,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     pub(super) static BEFORE_ACCESS_SNAPSHOT_PUBLISH: std::cell::RefCell<Option<FrameSyncProbe>> =
         const { std::cell::RefCell::new(None) };
+    pub(super) static AFTER_ACCESS_DELTA_SAMPLE: std::cell::RefCell<Option<FrameSyncProbe>> =
+        const { std::cell::RefCell::new(None) };
     pub(super) static AFTER_ACCESS_FRAME_SYNC: std::cell::RefCell<Option<FrameSyncProbe>> =
         const { std::cell::RefCell::new(None) };
     pub(super) static AFTER_ACCESS_TOMBSTONE_SYNC: std::cell::RefCell<Option<FrameSyncProbe>> =
@@ -64,6 +66,7 @@ struct CheckpointChunk {
 struct CheckpointFrame {
     chunks: Vec<CheckpointChunk>,
     pages: Vec<(u32, u64)>,
+    summaries: Vec<CheckpointSample>,
     used: usize,
     blocks: usize,
 }
@@ -136,7 +139,7 @@ impl CheckpointScan {
             if pages.replace {
                 frame.used += GROUP_HEADER;
             }
-            if pages.replace || !pages.records().is_empty() || (!self.full && !sample.has_more()) {
+            if pages.replace || !pages.records().is_empty() {
                 let start = frame.pages.len();
                 frame.pages.extend_from_slice(pages.records());
                 frame.chunks.push(CheckpointChunk {
@@ -144,6 +147,8 @@ impl CheckpointScan {
                     records: start..frame.pages.len(),
                     replace: pages.replace,
                 });
+            } else if !self.full && !sample.has_more() {
+                frame.summaries.push(sample);
             }
         }
         Ok((frame, false))
@@ -1172,13 +1177,21 @@ impl WorkerRuntime {
                     }
                 });
                 let life_owned = life.clone();
-                let (next_scan, frame, done) = flush
+                let (next_scan, mut frame, done) = flush
                     .blocking(move |flush| {
                         let (frame, done) = scan.sample(&life_owned, flush, capacity)?;
                         Ok((scan, frame, done))
                     })
                     .await?;
                 scan = next_scan;
+                #[cfg(test)]
+                if !full {
+                    AFTER_ACCESS_DELTA_SAMPLE.with(|probe| {
+                        if let Some(probe) = probe.take() {
+                            probe();
+                        }
+                    });
+                }
                 for chunk in &frame.chunks {
                     if chunk.replace {
                         writer.push_tombstone(chunk.sample.address, None).await?;
@@ -1189,21 +1202,44 @@ impl WorkerRuntime {
                 }
                 blocks += frame.blocks;
                 if !full {
-                    writer.flush_frame().await?;
-                    #[cfg(test)]
-                    AFTER_ACCESS_FRAME_SYNC.with(|probe| {
-                        if let Some(probe) = probe.take() {
-                            probe();
+                    let summaries = std::mem::take(&mut frame.summaries);
+                    if !frame.chunks.is_empty() {
+                        writer.flush_frame().await?;
+                        #[cfg(test)]
+                        AFTER_ACCESS_FRAME_SYNC.with(|probe| {
+                            if let Some(probe) = probe.take() {
+                                probe();
+                            }
+                        });
+                        if flush.is_shutdown() {
+                            frame.acknowledge(life, cut.membership, flush)?;
+                        } else {
+                            let life = life.clone();
+                            tokio::task::spawn_blocking(move || {
+                                frame.acknowledge(&life, cut.membership, &Flush::Periodic(None))
+                            })
+                            .await??;
                         }
-                    });
-                    if flush.is_shutdown() {
-                        frame.acknowledge(life, cut.membership, flush)?;
-                    } else {
+                    }
+                    if !summaries.is_empty() {
                         let life = life.clone();
-                        tokio::task::spawn_blocking(move || {
-                            frame.acknowledge(&life, cut.membership, &Flush::Periodic(None))
-                        })
-                        .await??;
+                        let acknowledge = move |flush: &Flush| {
+                            for sample in summaries {
+                                flush.check()?;
+                                sample.acknowledge(
+                                    &life,
+                                    cut.membership,
+                                    &[],
+                                    flush.preparation(),
+                                )?;
+                            }
+                            Ok(())
+                        };
+                        if flush.is_shutdown() {
+                            acknowledge(flush)?;
+                        } else {
+                            flush.blocking(acknowledge).await?;
+                        }
                     }
                 }
                 if done {

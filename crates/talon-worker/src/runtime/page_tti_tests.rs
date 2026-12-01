@@ -331,6 +331,76 @@ async fn periodic_stop_retires_synced_tombstone_and_age_frames() {
     }
 }
 
+#[test]
+fn periodic_stop_does_not_join_delta_acknowledgement_without_frame_io() {
+    use super::page_maintenance::AFTER_ACCESS_DELTA_SAMPLE;
+    use crate::page_access_shard::LOG_NAME;
+    use std::sync::mpsc;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        for dirty_summary in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let r = runtime(root.path(), false, 0, 100);
+            let block = id();
+            let state = r.page_lifecycle.block(&block);
+            r.page_clock.set(10_000);
+            r.serve_range(&request(0, 32)).await.unwrap();
+            assert_eq!(r.checkpoint_access_times().await.blocks, 1);
+            let paged = r.paged.as_ref().unwrap();
+            let log = paged.dir_for(&block).parent().unwrap().join(LOG_NAME);
+            let initial = std::fs::metadata(&log).unwrap().len();
+            if dirty_summary {
+                state
+                    .acquire(PageIndex(1))
+                    .unwrap()
+                    .record_access_and_release(Some(20_000));
+            }
+            paged.evict_page(&block, PageIndex(1)).unwrap();
+            assert!(r.index.clear_page(&block, PageIndex(1)));
+            assert_eq!(state.dirty().is_some(), dirty_summary);
+
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            for _ in 0..crate::page_lifecycle::disk_shard(&block) {
+                r.checkpoint_periodic(&stopped).await;
+            }
+            let (release, held) = mpsc::channel::<()>();
+            let (sampled, at_ack) = tokio::sync::oneshot::channel();
+            AFTER_ACCESS_DELTA_SAMPLE.with(|probe| {
+                probe.replace(Some(Box::new(move || {
+                    let (ready, started) = mpsc::channel();
+                    tokio::task::spawn_blocking(move || {
+                        ready.send(()).unwrap();
+                        let _ = held.recv();
+                    });
+                    started.recv_timeout(Duration::from_secs(2)).unwrap();
+                    sampled.send(()).unwrap();
+                })));
+            });
+            let result = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(r.checkpoint_periodic(&stopped), async {
+                    at_ack.await.unwrap();
+                    stop.send(true).unwrap();
+                });
+            })
+            .await;
+            let cursor_released = r.page_checkpoint.try_lock().is_ok();
+            drop(release);
+            result.expect("a frame without I/O must release the checkpoint during stop");
+            assert!(cursor_released);
+            assert_eq!(r.page_lifecycle.checkpoint_backlog().pending_deletions, 0);
+            assert_eq!(std::fs::metadata(&log).unwrap().len(), initial + 27);
+            assert_eq!(state.dirty().is_some(), dirty_summary);
+            assert_eq!(r.checkpoint_access_times().await.bytes, 0);
+            assert!(state.dirty().is_none());
+        }
+    });
+}
+
 #[tokio::test]
 async fn matching_log_failure_keeps_the_durable_snapshot_and_schedules_repair() {
     use crate::page_access_shard::{self, FILE_NAME, LOG_NAME};
@@ -3079,6 +3149,131 @@ async fn streamed_snapshot_replaces_earlier_batches_after_whole_address_reuse() 
     assert_eq!(
         (pages.last_access(0), pages.last_access(1)),
         (None, Some(20_000))
+    );
+}
+
+#[tokio::test]
+async fn repeated_whole_address_reuse_releases_the_snapshot_cursor() {
+    use super::page_maintenance::BEFORE_ACCESS_SAMPLE;
+    use crate::page_access_shard::{self, Preparation, FILE_NAME, FRAME_BYTES, TEMP_PREFIX};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn before_samples(sample: Rc<dyn Fn(usize)>, step: usize) {
+        BEFORE_ACCESS_SAMPLE.with(|probe| {
+            probe.replace(Some(Box::new(move || {
+                sample(step);
+                if step < 4 {
+                    before_samples(sample, step + 1);
+                }
+            })));
+        });
+    }
+
+    const PAGES: u32 = 6000;
+    let root = tempfile::tempdir().unwrap();
+    let r = runtime(root.path(), false, 0, 100);
+    let wide = (0..)
+        .map(|offset| BlockId {
+            offset: offset * u64::from(PAGES * 16),
+            block_size: PAGES * 16,
+            ..id()
+        })
+        .find(|block| crate::page_lifecycle::disk_shard(block) == 0)
+        .unwrap();
+    let later = checkpoint_block(1);
+    let paged = r.paged.as_ref().unwrap();
+    let seed_disk = |id: &BlockId| {
+        paged.write_sidecar(id, id.block_size.into()).unwrap();
+        paged
+            .put_page(id, PageIndex(0), Bytes::from_static(&[8; 16]))
+            .unwrap();
+    };
+    seed_disk(&wide);
+    let wide_state = r.page_lifecycle.block(&wide);
+    wide_state.register_fixture(PageIndex(0), Some(10_000), 10_000, true);
+    assert_eq!(r.checkpoint_access_times().await.blocks, 1);
+    let shard_dir = paged.dir_for(&wide).parent().unwrap().to_path_buf();
+    let base = std::fs::read(shard_dir.join(FILE_NAME)).unwrap();
+    r.page_lifecycle.begin_checkpoint_snapshot(0);
+    for page in 1..PAGES {
+        wide_state.register_fixture(PageIndex(page), Some(10_000), 10_000, true);
+    }
+    seed_disk(&later);
+    r.page_lifecycle
+        .block(&later)
+        .register_fixture(PageIndex(0), Some(20_000), 20_000, true);
+
+    let samples = Rc::new(Cell::new(0));
+    let temp_bytes = Rc::new(Cell::new(0));
+    let (index, key, dir) = (r.index.clone(), wide.clone(), shard_dir.clone());
+    let (sample_count, largest_temp) = (samples.clone(), temp_bytes.clone());
+    before_samples(
+        Rc::new(move |step| {
+            sample_count.set(sample_count.get() + 1);
+            let size = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX))
+                .map(|entry| entry.metadata().unwrap().len())
+                .sum();
+            largest_temp.set(largest_temp.get().max(size));
+            if step > 0 {
+                index.remove(&key).unwrap();
+                let age = 20_000 + step as u64;
+                for page in 1..PAGES {
+                    wide_state.register_fixture(PageIndex(page), Some(age), age, true);
+                }
+            }
+        }),
+        0,
+    );
+    let abandoned = r.checkpoint_next_shard().await;
+    BEFORE_ACCESS_SAMPLE.with(|probe| probe.take());
+    assert_eq!(
+        (abandoned.blocks, abandoned.bytes, abandoned.failures),
+        (0, 0, 0)
+    );
+    assert_eq!(samples.get(), 3);
+    assert!(((FRAME_BYTES / 2) as u64..=(2 * FRAME_BYTES + 20) as u64).contains(&temp_bytes.get()));
+    assert_eq!(std::fs::read(shard_dir.join(FILE_NAME)).unwrap(), base);
+    assert!(
+        r.page_lifecycle
+            .checkpoint_cut(0, Preparation::Wait)
+            .unwrap()
+            .snapshot_required
+    );
+    assert_eq!(r.checkpoint_next_shard().await.blocks, 1);
+
+    // End churn on the same physical page address with no known age. The
+    // retry must drop its previous age even though the page is still resident.
+    paged.delete_block(&wide).unwrap();
+    r.index.remove(&wide).unwrap();
+    seed_disk(&wide);
+    let state = r.page_lifecycle.block(&wide);
+    state.register_fixture(PageIndex(0), None, 30_000, false);
+    paged
+        .put_page(&wide, PageIndex(1), Bytes::from_static(&[9; 16]))
+        .unwrap();
+    state.register_fixture(PageIndex(1), Some(30_000), 30_000, true);
+    assert_eq!(r.checkpoint_access_times().await.blocks, 1);
+    assert_eq!(r.page_lifecycle.checkpoint_backlog().pending_deletions, 0);
+    let replay = page_access_shard::load(&shard_dir, 0, 16, 30_000).unwrap();
+    assert_eq!(
+        replay.records[&page_access_shard::standalone(&wide)].records,
+        [(1, 30_000)].into()
+    );
+    drop(r);
+    let reopened = runtime(root.path(), false, 0, 100);
+    let state = reopened.page_lifecycle.block(&wide);
+    assert!(state.acquire(PageIndex(0)).is_some());
+    assert_eq!(
+        (state.last_access(0), state.last_access(1)),
+        (None, Some(30_000))
+    );
+    assert_eq!(
+        reopened.page_lifecycle.block(&later).last_access(0),
+        Some(20_000)
     );
 }
 
