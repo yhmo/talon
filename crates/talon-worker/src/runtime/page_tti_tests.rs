@@ -2693,7 +2693,7 @@ async fn standalone_checkpoint_grants_each_snapshot_and_delta_byte_once() {
 }
 
 #[test]
-fn scheduled_access_checkpoint_drains_on_stop_with_contended_preparation() {
+fn scheduled_access_checkpoint_discards_queued_preparation_on_stop() {
     use super::page_maintenance::{BEFORE_ACCESS_INVENTORY, BEFORE_ACCESS_SAMPLE};
     use crate::background::BackgroundScheduler;
     use std::sync::mpsc;
@@ -2724,95 +2724,66 @@ fn scheduled_access_checkpoint_drains_on_stop_with_contended_preparation() {
                 .await
                 .unwrap();
             let (release, hold) = mpsc::channel();
-            let (ready, started) = mpsc::channel();
             let (entered, entered_rx) = tokio::sync::oneshot::channel();
-            let mut cut_holder = None;
+            let occupy_pool = move || {
+                let (ready, started) = mpsc::channel();
+                tokio::task::spawn_blocking(move || {
+                    ready.send(()).unwrap();
+                    let _ = hold.recv_timeout(Duration::from_secs(5));
+                });
+                started.recv_timeout(Duration::from_secs(2)).unwrap();
+                entered.send(()).unwrap();
+            };
             match stage {
-                Preparation::Cut => {
-                    let index = worker.index.clone();
-                    cut_holder = Some(std::thread::spawn(move || {
-                        index.with_directory_writer(|_| {
-                            ready.send(()).unwrap();
-                            let _ = hold.recv_timeout(Duration::from_secs(5));
-                        });
-                    }));
-                    started.recv_timeout(Duration::from_secs(2)).unwrap();
-                }
-                Preparation::Inventory => {
-                    tokio::task::spawn_blocking(move || {
-                        ready.send(()).unwrap();
-                        let _ = hold.recv();
-                    });
-                    started.recv_timeout(Duration::from_secs(2)).unwrap();
-                    BEFORE_ACCESS_INVENTORY.with(|probe| {
-                        probe.replace(Some(Box::new(move || {
-                            entered.send(()).unwrap();
-                        })));
-                    });
-                }
-                Preparation::Sample => {
-                    BEFORE_ACCESS_SAMPLE.with(|probe| {
-                        probe.replace(Some(Box::new(move || {
-                            tokio::task::spawn_blocking(move || {
-                                ready.send(()).unwrap();
-                                let _ = hold.recv();
-                            });
-                            started.recv_timeout(Duration::from_secs(2)).unwrap();
-                            entered.send(()).unwrap();
-                        })));
-                    });
-                }
+                Preparation::Cut => occupy_pool(),
+                Preparation::Inventory => BEFORE_ACCESS_INVENTORY.with(|probe| {
+                    probe.replace(Some(Box::new(occupy_pool)));
+                }),
+                Preparation::Sample => BEFORE_ACCESS_SAMPLE.with(|probe| {
+                    probe.replace(Some(Box::new(occupy_pool)));
+                }),
             }
             let mut scheduler = BackgroundScheduler::new(1);
             let stop = scheduler.stop_signal();
             let runtime = worker.clone();
-            let (admitted, admitted_rx) = tokio::sync::oneshot::channel();
-            let mut admitted = Some(admitted);
             scheduler.register(
                 "test_access_checkpoint",
                 Duration::from_secs(60),
                 move || {
                     let runtime = runtime.clone();
                     let stop = stop.clone();
-                    let admitted = admitted.take();
-                    async move {
-                        if let Some(admitted) = admitted {
-                            admitted.send(()).unwrap();
-                        }
-                        runtime.checkpoint_periodic(&stop).await;
-                    }
+                    async move { runtime.checkpoint_periodic(&stop).await }
                 },
             );
             let handle = scheduler.start();
-            admitted_rx.await.unwrap();
-            if !matches!(stage, Preparation::Cut) {
-                tokio::time::timeout(Duration::from_secs(2), entered_rx)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(worker.page_mutations.active_count(), 1, "{stage:?}");
-            }
-            let now = tokio::time::Instant::now();
+            tokio::time::timeout(Duration::from_secs(2), entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
             if matches!(stage, Preparation::Cut) {
-                // Give the admitted invocation a turn to attempt the cut.
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                // Cut has no probe. Taking the shard gate and queueing the
+                // cut happen in one turn of this current-thread runtime.
+                let gate = worker.page_lifecycle.checkpoint_gate(0);
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while gate.try_lock().is_ok() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
             }
-            let (_, drained) = tokio::join!(
-                tokio::time::sleep(Duration::from_millis(20)),
-                tokio::time::timeout(Duration::from_millis(500), handle.shutdown()),
-            );
-            let released = release.send(());
-            if let Some(thread) = cut_holder {
-                thread.join().unwrap();
-            }
-            assert!(
-                released.is_ok(),
-                "preparation held the scheduler until release: {stage:?}"
-            );
-            assert!(now.elapsed() < Duration::from_secs(2), "{stage:?}");
-            drained.expect("scheduler failed to drain with checkpoint preparation queued");
+            assert_eq!(worker.page_mutations.active_count(), 1, "{stage:?}");
+            tokio::time::timeout(Duration::from_millis(500), handle.shutdown())
+                .await
+                .expect("scheduler failed to drain with checkpoint preparation queued");
             assert_eq!(worker.page_mutations.active_count(), 0, "{stage:?}");
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| {}))
+                .await
+                .unwrap()
+                .unwrap();
             assert!(worker.page_lifecycle.block(&block).dirty().is_some());
+            assert_eq!(worker.checkpoint_access_times().await.blocks, 1);
         });
     }
 }

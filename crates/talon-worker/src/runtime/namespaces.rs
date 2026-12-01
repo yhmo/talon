@@ -3813,6 +3813,7 @@ page_tti_hours = 2
                 for (age, stage, stop_while_held) in [
                     (30_000, &BEFORE_ACCESS_SAMPLE, false),
                     (40_000, &AFTER_ACCESS_FRAME_SYNC, false),
+                    #[cfg(target_os = "linux")]
                     (50_000, &AFTER_ACCESS_FRAME_SYNC, true),
                 ] {
                     state
@@ -3824,18 +3825,13 @@ page_tti_hours = 2
                         worker.checkpoint_periodic(&stop).await;
                     }
                     periodic_checkpoint_with_catalog_reader(worker, stage, stop_while_held).await;
-                    assert_eq!(state.dirty().is_some(), stop_while_held);
+                    assert!(state.dirty().is_none());
                     let saved = crate::page_access_shard::load(&shard_dir, shard, 4, age).unwrap();
                     let records = saved.records.values().next().unwrap();
                     assert_eq!(records.records[&0], age);
                     assert_eq!(records.records[&1], 10_000);
                     drop(stop_tx);
                 }
-                let (_stop_tx, stop) = tokio::sync::watch::channel(false);
-                for _ in 0..crate::page_lifecycle::SHARDS {
-                    worker.checkpoint_periodic(&stop).await;
-                }
-                assert!(state.dirty().is_none());
             }
             drop(root);
 
@@ -3903,6 +3899,62 @@ page_tti_hours = 2
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn catalog_periodic_checkpoint_queues_writer_during_reader_handoff() {
+        use super::super::page_maintenance::BEFORE_ACCESS_SAMPLE;
+        use crate::page_access_shard::LOG_NAME;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = open(
+            dir.path(),
+            &WorkerConfig {
+                page_tti_hours: 1,
+                ..config()
+            },
+            Arc::default(),
+        );
+        let worker = root.default_runtime();
+        let block = block(16);
+        let shard = crate::page_lifecycle::disk_shard(&block);
+        worker.page_clock.set(10_000);
+        worker
+            .commit_fetched_page(&block, PageIndex(0), 16, Bytes::from_static(b"page"))
+            .await
+            .unwrap();
+        assert_eq!(worker.checkpoint_access_times().await.blocks, 1);
+        let state = worker.page_lifecycle.block(&block);
+        let block_dir = worker.paged.as_ref().unwrap().dir_for(&block);
+        let shard_dir = block_dir.parent().unwrap();
+
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        for (age, ticks, stop_while_held) in [
+            (20_000, shard, false),
+            (30_000, crate::page_lifecycle::SHARDS - 1, true),
+        ] {
+            state
+                .acquire(PageIndex(0))
+                .unwrap()
+                .record_access_and_release(Some(age));
+            for _ in 0..ticks {
+                worker.checkpoint_periodic(&stop).await;
+            }
+            let before = std::fs::read(shard_dir.join(LOG_NAME)).unwrap();
+            periodic_checkpoint_with_catalog_reader(worker, &BEFORE_ACCESS_SAMPLE, stop_while_held)
+                .await;
+            assert_eq!(state.dirty().is_some(), stop_while_held);
+            if stop_while_held {
+                assert_eq!(std::fs::read(shard_dir.join(LOG_NAME)).unwrap(), before);
+            }
+            let saved = crate::page_access_shard::load(shard_dir, shard, 4, age).unwrap();
+            assert_eq!(saved.records.values().next().unwrap().records[&0], 20_000);
+        }
+        assert_eq!(worker.checkpoint_access_times().await.blocks, 1);
+        assert!(state.dirty().is_none());
+        let saved = crate::page_access_shard::load(shard_dir, shard, 4, 30_000).unwrap();
+        assert_eq!(saved.records.values().next().unwrap().records[&0], 30_000);
+    }
+
     async fn periodic_checkpoint_with_catalog_reader(
         worker: &Arc<WorkerRuntime>,
         stage: &'static std::thread::LocalKey<
@@ -3911,23 +3963,30 @@ page_tti_hours = 2
         stop_while_held: bool,
     ) {
         let (start, entered) = tokio::sync::oneshot::channel();
-        let (release, hold) = std::sync::mpsc::channel();
-        let index = worker.index.clone();
-        let (ready, locked) = std::sync::mpsc::channel();
-        let (take_lock, requested) = std::sync::mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            requested.recv_timeout(Duration::from_secs(2)).unwrap();
-            index.with_directory_reader(|| {
-                ready.send(()).unwrap();
-                let _ = hold.recv_timeout(Duration::from_secs(5));
+        let readers = std::array::from_fn::<_, 2, _>(|_| {
+            let (release, hold) = std::sync::mpsc::channel();
+            let (ready, locked) = std::sync::mpsc::channel();
+            let (take_lock, requested) = std::sync::mpsc::channel();
+            let index = worker.index.clone();
+            let reader = std::thread::spawn(move || {
+                requested.recv_timeout(Duration::from_secs(5)).unwrap();
+                index.with_directory_reader(|| {
+                    ready.send(()).unwrap();
+                    let _ = hold.recv_timeout(Duration::from_secs(5));
+                });
             });
+            ((take_lock, locked), (reader, release))
         });
+        let [(first_request, (first_reader, release_first)), (second_request, (second_reader, release_second))] =
+            readers;
         // Take the lock at the selected sample or ack boundary. Holding it
         // earlier could hold up a Catalog operation unrelated to the test.
         stage.with(|probe| {
             probe.replace(Some(Box::new(move || {
-                take_lock.send(()).unwrap();
-                locked.recv_timeout(Duration::from_secs(2)).unwrap();
+                for (take_lock, locked) in [first_request, second_request] {
+                    take_lock.send(()).unwrap();
+                    locked.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
                 start.send(()).unwrap();
             })));
         });
@@ -3938,29 +3997,56 @@ page_tti_hours = 2
             .await
             .unwrap()
             .unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            // With only readers holding the directory, Linux std's RwLock
+            // refuses a fresh reader once a blocking writer queues.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while worker.index.try_directory_reader() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("periodic checkpoint never queued a directory writer");
+        }
+        #[cfg(not(target_os = "linux"))]
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(
             !tick.is_finished(),
             "periodic checkpoint skipped a contended lock"
         );
         assert_eq!(worker.page_mutations.active_count(), 1);
+        release_first.send(()).unwrap();
+        first_reader.join().unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(!worker.index.try_directory_reader());
         if stop_while_held {
             stop.send(true).unwrap();
-            tokio::time::timeout(Duration::from_millis(500), &mut tick)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(worker.page_mutations.active_count(), 0);
-            assert!(worker.page_checkpoint.try_lock().is_ok());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), &mut tick)
+                    .await
+                    .is_err(),
+                "stop detached an already started directory lock wait"
+            );
+            assert_eq!(worker.page_mutations.active_count(), 1);
+            assert!(worker.page_checkpoint.try_lock().is_err());
         }
-        release.send(()).unwrap();
-        reader.join().unwrap();
-        if !stop_while_held {
-            tokio::time::timeout(Duration::from_secs(2), tick)
-                .await
-                .unwrap()
-                .unwrap();
-        }
+        release_second.send(()).unwrap();
+        second_reader.join().unwrap();
+        #[cfg(target_os = "linux")]
+        tokio::time::timeout(Duration::from_secs(2), async {
+            // Fresh readers keep attempting access as the checkpoint runs.
+            while !tick.is_finished() {
+                worker.index.try_directory_reader();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("checkpoint failed to progress while fresh readers attempted access");
+        tokio::time::timeout(Duration::from_secs(2), tick)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(worker.page_mutations.active_count(), 0);
     }
 

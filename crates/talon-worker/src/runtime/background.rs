@@ -141,6 +141,9 @@ impl WorkerBackground {
                         ) {
                             namespace.checkpoint_periodic(&stop).await;
                         }
+                        if *stop.borrow() {
+                            break;
+                        }
                         if due(
                             &last_small,
                             &namespace,
@@ -263,8 +266,8 @@ impl WorkerBackground {
         self.worker.stop_storage_checkpoints();
     }
 
-    /// Stop admission, finish active maintenance and owned mutations, then flush access metadata
-    /// using the same disk budget. External process shutdown deadlines still apply.
+    /// Stop admission and drain started maintenance, including checkpoint lock waits and
+    /// owned mutations. The advisory access flush window starts after the drain.
     pub async fn shutdown(self) {
         self.begin_shutdown();
         self.scheduler.shutdown().await;
