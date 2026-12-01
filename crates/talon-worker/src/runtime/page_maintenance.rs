@@ -2,12 +2,13 @@
 use super::*;
 use crate::block_key::BlockKey;
 use crate::page_access_shard::{
-    self, Change, Flush, Preparation, Writer, GROUP_HEADER, MAX_REMOVAL_BYTES, PAGE_BYTES,
+    self, Flush, Preparation, Writer, GROUP_HEADER, MAX_REMOVAL_BYTES, PAGE_BYTES,
 };
 use crate::page_access_store::PageAccessStore;
 use crate::page_gc::{CheckpointReport, GcReport};
 use crate::page_lifecycle::{
-    CheckpointInventory, CheckpointSample, GcCandidate, PageLifecycle, PagedMutation, SHARDS,
+    CheckpointInventory, CheckpointSample, GcCandidate, PageLifecycle, PagedMutation, ReplayedAges,
+    SHARDS,
 };
 use talon_core::WorkerConfig;
 #[cfg(test)]
@@ -23,12 +24,22 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     pub(super) static AFTER_ACCESS_FRAME_SYNC: std::cell::RefCell<Option<FrameSyncProbe>> =
         const { std::cell::RefCell::new(None) };
+    pub(super) static AFTER_ACCESS_TOMBSTONE_SYNC: std::cell::RefCell<Option<FrameSyncProbe>> =
+        const { std::cell::RefCell::new(None) };
+    pub(super) static AFTER_ACCESS_SNAPSHOT_PUBLISH: std::cell::RefCell<Option<FrameSyncProbe>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Default)]
 pub(super) struct CheckpointCursor {
     shard: usize,
     inventory: Option<CheckpointInventory>,
+}
+
+#[derive(Default)]
+struct CheckpointProgress {
+    bytes: usize,
+    saved: bool,
 }
 
 struct CheckpointScan {
@@ -257,7 +268,7 @@ impl WorkerRuntime {
                 .filter_map(|&slot| Some((self.page_lifecycle.recovery_address(slot)?, slot)))
                 .collect();
             let mut future = 0;
-            let mut invalid = HashMap::<_, HashSet<_>>::new();
+            let mut replayed = HashMap::<_, ReplayedAges>::new();
             let recovered = page_access_shard::recover(
                 &dir,
                 shard,
@@ -265,30 +276,17 @@ impl WorkerRuntime {
                 now,
                 |address, change| {
                     if let Some(&slot) = addresses.get(&address) {
-                        match change {
-                            Change::Replace(_) => {
-                                invalid.remove(&slot);
-                            }
-                            Change::DeletePage(page) => {
-                                if let Some(pages) = invalid.get_mut(&slot) {
-                                    pages.remove(&page);
-                                }
-                            }
-                            Change::Merge(_) => {}
-                        }
-                        self.page_lifecycle
-                            .replay_access(slot, change, now, |page, valid| {
-                                if !valid {
-                                    future += 1;
-                                    invalid.entry(slot).or_default().insert(page);
-                                } else if let Some(invalid) = invalid.get_mut(&slot) {
-                                    invalid.remove(&page);
-                                }
-                            });
+                        future += self.page_lifecycle.replay_access(
+                            slot,
+                            change,
+                            now,
+                            replayed.entry(slot).or_default(),
+                        );
                     }
                 },
             );
-            let mut rewrite = invalid.values().any(|pages| !pages.is_empty());
+            let mut rewrite = replayed.values().any(ReplayedAges::has_invalid);
+            drop(replayed);
             let mut corrupt = false;
             let mut reset = false;
             let sidecars = recovered.as_ref().is_ok_and(Option::is_none) && !paged.journaled();
@@ -974,11 +972,13 @@ impl WorkerRuntime {
                 let shard = cursor.shard;
                 cursor.shard = (shard + 1) % SHARDS;
                 let remaining = if all { SHARDS - step } else { SHARDS - shard };
-                let mut bytes = 0;
-                let result = runtime.checkpoint_shard(shard, remaining, &mut cursor.inventory, &flush, budget, &mut bytes).await;
-                report.bytes += bytes as u64;
-                if bytes > 0 {
-                    runtime.page_gc_metrics.checkpoint_bytes.add(bytes as u64);
+                let mut progress = CheckpointProgress::default();
+                let result = runtime.checkpoint_shard(shard, remaining, &mut cursor.inventory, &flush, budget, &mut progress).await;
+                report.bytes += progress.bytes as u64;
+                if progress.bytes > 0 {
+                    runtime.page_gc_metrics.checkpoint_bytes.add(progress.bytes as u64);
+                }
+                if progress.saved {
                     runtime.page_gc_metrics.checkpoint_at.set(runtime.page_clock.now() as f64 / 1000.0);
                 }
                 match result {
@@ -995,9 +995,9 @@ impl WorkerRuntime {
             }
             if all || cursor.shard == 0 {
                 cursor.inventory = None;
-                if matches!(flush, Flush::Periodic(_)) && flush.check().is_ok() {
-                    runtime.refresh_checkpoint_metrics(&flush).await;
-                }
+            }
+            if report.failures > 0 || (!flush.is_shutdown() && (all || cursor.shard == 0)) {
+                runtime.refresh_checkpoint_metrics(&flush).await;
             }
             report
         }).await
@@ -1010,7 +1010,7 @@ impl WorkerRuntime {
         inventory: &mut Option<CheckpointInventory>,
         flush: &Flush,
         budget: &crate::background::BackgroundBudget,
-        bytes: &mut usize,
+        progress: &mut CheckpointProgress,
     ) -> anyhow::Result<usize> {
         let paged = self.paged.as_ref().expect("paged access tracking");
         let life = &self.page_lifecycle;
@@ -1077,7 +1077,8 @@ impl WorkerRuntime {
             active: None,
         };
         let dir = paged.root().join(format!("{shard:02x}"));
-        if !flush.wait(tokio::fs::try_exists(&dir)).await?? {
+        let probe = dir.clone();
+        if !flush.blocking(move |_| probe.try_exists()).await? {
             return Ok(0);
         }
         let mut writer = Writer::open(
@@ -1136,16 +1137,23 @@ impl WorkerRuntime {
                     }
                     let Some(through) = through else { break };
                     writer.flush_frame().await?;
-                    flush.check()?;
+                    #[cfg(test)]
+                    AFTER_ACCESS_TOMBSTONE_SYNC.with(|probe| {
+                        if let Some(probe) = probe.take() {
+                            probe();
+                        }
+                    });
                     if flush.is_shutdown() {
+                        flush.check()?;
                         life.acknowledge_tombstones(shard, through, Preparation::Try)?;
                     } else {
                         let life = life.clone();
-                        flush
-                            .blocking(move |flush| {
-                                life.acknowledge_tombstones(shard, through, flush.preparation())
-                            })
-                            .await?;
+                        // The frame is durable. Keep the shard until its
+                        // removals are retired, including during stop.
+                        tokio::task::spawn_blocking(move || {
+                            life.acknowledge_tombstones(shard, through, Preparation::Wait)
+                        })
+                        .await??;
                     }
                 }
             }
@@ -1192,9 +1200,10 @@ impl WorkerRuntime {
                         frame.acknowledge(life, cut.membership, flush)?;
                     } else {
                         let life = life.clone();
-                        flush
-                            .blocking(move |flush| frame.acknowledge(&life, cut.membership, flush))
-                            .await?;
+                        tokio::task::spawn_blocking(move || {
+                            frame.acknowledge(&life, cut.membership, &Flush::Periodic(None))
+                        })
+                        .await??;
                     }
                 }
                 if done {
@@ -1217,17 +1226,24 @@ impl WorkerRuntime {
             }
             writer.finish(&mut journal).await?;
             if full {
+                #[cfg(test)]
+                AFTER_ACCESS_SNAPSHOT_PUBLISH.with(|probe| {
+                    if let Some(probe) = probe.take() {
+                        probe();
+                    }
+                });
                 let life = self.page_lifecycle.clone();
-                flush
-                    .blocking(move |flush| {
-                        life.finish_checkpoint_snapshot(shard, cut, flush.preparation())
-                    })
-                    .await?;
+                // The new baseline and its matching log are already durable.
+                tokio::task::spawn_blocking(move || {
+                    life.finish_checkpoint_snapshot(shard, cut, Preparation::Wait)
+                })
+                .await??;
             }
             Ok(blocks)
         }
         .await;
-        *bytes = writer.written();
+        progress.bytes = writer.written();
+        progress.saved = writer.made_progress();
         writer.record_progress(&mut journal);
         result
     }

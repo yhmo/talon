@@ -2,7 +2,7 @@
 use crate::block_key::BlockKey;
 use crate::catalog::{DiskId, Geometry};
 use crate::page_access_shard::{Address, Change, Flush, JournalState, Preparation};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -1016,8 +1016,50 @@ pub(crate) struct Removal {
     pub address: Address,
     pub page: Option<u32>,
     since: Instant,
-    previous_for_address: u64,
-    covered_by_snapshot: bool,
+}
+
+#[derive(Default)]
+struct RemovalRevisions {
+    latest: u64,
+    covered_through: u64,
+}
+
+#[derive(Default)]
+struct AddressRemovals {
+    whole: RemovalRevisions,
+    pages: HashMap<u32, RemovalRevisions>,
+}
+
+impl AddressRemovals {
+    fn record(&mut self, page: Option<u32>, revision: u64) {
+        let scoped = match page {
+            Some(page) => self.pages.entry(page).or_default(),
+            None => &mut self.whole,
+        };
+        scoped.latest = revision;
+    }
+
+    fn retire_prefix(&mut self, page: Option<u32>, revision: u64) {
+        match page {
+            Some(page) => {
+                if self.pages[&page].latest == revision {
+                    self.pages.remove(&page);
+                }
+            }
+            None if self.whole.latest == revision => self.whole.latest = 0,
+            None => {}
+        }
+    }
+
+    fn covers(&self, page: Option<u32>, revision: u64) -> bool {
+        match page {
+            Some(page) => {
+                revision <= self.whole.covered_through
+                    || revision <= self.pages[&page].covered_through
+            }
+            None => revision <= self.whole.covered_through,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1026,8 +1068,10 @@ struct CheckpointShard {
     version: u64,
     membership: u64,
     removed: BTreeMap<u64, Removal>,
-    latest_removal: HashMap<Address, u64>,
+    removals_by_address: HashMap<Address, AddressRemovals>,
     repair: Option<(u64, Instant)>,
+    #[cfg(test)]
+    snapshot_removal_lookups: (usize, usize),
 }
 impl CheckpointShard {
     fn mark(&mut self, slot: usize, now: u64) {
@@ -1089,20 +1133,18 @@ impl CheckpointShard {
             // made after the next snapshot cut.
             self.require_repair();
             self.removed.clear();
-            self.latest_removal.clear();
+            self.removals_by_address.clear();
         } else {
-            let previous_for_address = self
-                .latest_removal
-                .insert(address, self.membership)
-                .unwrap_or(0);
+            self.removals_by_address
+                .entry(address)
+                .or_default()
+                .record(page, self.membership);
             self.removed.insert(
                 self.membership,
                 Removal {
                     address,
                     page,
                     since,
-                    previous_for_address,
-                    covered_by_snapshot: false,
                 },
             );
         }
@@ -1117,25 +1159,9 @@ impl CheckpointShard {
         self.repair = Some((self.membership, since));
     }
 
-    fn removed_after(&self, address: Address, membership: u64) -> bool {
-        self.latest_removal
-            .get(&address)
-            .is_some_and(|&revision| revision > membership)
-    }
-
-    fn for_snapshot_removal(
-        &mut self,
-        address: Address,
-        membership: u64,
-        mut visit: impl FnMut(&mut Removal),
-    ) {
-        let mut revision = self.latest_removal.get(&address).copied().unwrap_or(0);
-        // Prefix retirement can leave a link to an older removed record.
-        // Snapshot sampling only follows links newer than its own cut.
-        while revision > membership {
-            let removal = self.removed.get_mut(&revision).unwrap();
-            revision = removal.previous_for_address;
-            visit(removal);
+    fn keep_scheduled(&mut self, slot: usize) {
+        if let Some(oldest) = self.get(slot).map(|group| group.oldest) {
+            self.mark(slot, oldest);
         }
     }
 
@@ -1146,31 +1172,41 @@ impl CheckpointShard {
             .is_some_and(|(&revision, _)| revision <= through)
         {
             let (revision, removal) = self.removed.pop_first().unwrap();
-            if self.latest_removal.get(&removal.address) == Some(&revision) {
-                self.latest_removal.remove(&removal.address);
+            let scoped = self.removals_by_address.get_mut(&removal.address).unwrap();
+            scoped.retire_prefix(removal.page, revision);
+            if scoped.whole.latest == 0 && scoped.pages.is_empty() {
+                self.removals_by_address.remove(&removal.address);
             }
         }
         if self.removed.is_empty() {
-            self.latest_removal = HashMap::new();
+            self.removals_by_address = HashMap::new();
+        }
+    }
+
+    fn start_snapshot(&mut self) {
+        self.require_repair();
+        // A failed snapshot may have marked coverage. Only the new cut and
+        // records emitted by this attempt can retire removals.
+        for removals in self.removals_by_address.values_mut() {
+            removals.whole.covered_through = 0;
+            for page in removals.pages.values_mut() {
+                page.covered_through = 0;
+            }
         }
     }
 
     fn retire_snapshot_removals(&mut self, membership: u64) {
-        // A retry's cut already includes every removal marked by the
-        // previous attempt. Only this attempt can mark newer removals.
-        self.retire_removals(membership);
-        let before = self.removed.len();
-        self.removed
-            .retain(|_, removal| !removal.covered_by_snapshot);
-        if self.removed.len() != before {
-            self.latest_removal = HashMap::new();
-            for (&revision, removal) in &mut self.removed {
-                removal.previous_for_address = self
-                    .latest_removal
-                    .insert(removal.address, revision)
-                    .unwrap_or(0);
+        let old = std::mem::take(&mut self.removals_by_address);
+        self.removed.retain(|&revision, removal| {
+            if revision <= membership || old[&removal.address].covers(removal.page, revision) {
+                return false;
             }
-        }
+            self.removals_by_address
+                .entry(removal.address)
+                .or_default()
+                .record(removal.page, revision);
+            true
+        });
     }
 
     fn cut(&self, ceiling: usize) -> CheckpointCut {
@@ -1497,9 +1533,23 @@ pub(crate) struct PageLifecycle {
     gates: Arc<MutationGates>,
     checkpoints: Vec<Arc<tokio::sync::Mutex<JournalState>>>,
     #[cfg(test)]
+    pub replay_row_lookups: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
     checkpoint_inventory_work: [std::sync::atomic::AtomicUsize; 2],
     #[cfg(test)]
     inventory_probe: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+}
+
+#[derive(Default)]
+pub(crate) struct ReplayedAges {
+    restored: HashSet<u32>,
+    invalid: HashSet<u32>,
+}
+
+impl ReplayedAges {
+    pub fn has_invalid(&self) -> bool {
+        !self.invalid.is_empty()
+    }
 }
 
 fn disk_shard_key(id: &BlockKey) -> usize {
@@ -1521,6 +1571,8 @@ impl PageLifecycle {
         Self {
             index,
             checkpoints: (0..SHARDS).map(|_| Arc::default()).collect(),
+            #[cfg(test)]
+            replay_row_lookups: Default::default(),
             #[cfg(test)]
             checkpoint_inventory_work: Default::default(),
             #[cfg(test)]
@@ -1794,32 +1846,50 @@ impl PageLifecycle {
         slot: usize,
         change: Change<'_>,
         now: u64,
-        mut observe: impl FnMut(u32, bool),
-    ) {
+        replayed: &mut ReplayedAges,
+    ) -> u64 {
+        let mut future = 0;
         self.index.with_page_slot(slot, true, |_, rows| {
+            let get = |page| {
+                #[cfg(test)]
+                self.replay_row_lookups.fetch_add(1, Ordering::Relaxed);
+                rows.get(page)
+            };
             let pages = match change {
                 Change::Replace(pages) => {
-                    for (_, row) in rows.iter_from(0) {
-                        row.restore(None);
+                    // Residency is stable during replay. Only rows populated
+                    // by earlier records in this replay can need resetting.
+                    for page in std::mem::take(&mut replayed.restored) {
+                        get(page).unwrap().restore(None);
                     }
+                    replayed.invalid = HashSet::new();
                     pages
                 }
                 Change::Merge(pages) => pages,
                 Change::DeletePage(page) => {
-                    if let Some(row) = rows.get(page) {
-                        row.restore(None);
+                    if replayed.restored.remove(&page) {
+                        get(page).unwrap().restore(None);
                     }
+                    replayed.invalid.remove(&page);
                     return;
                 }
             };
             for &(page, age) in pages {
-                if let Some(row) = rows.get(page) {
+                if let Some(row) = get(page) {
                     let valid = age <= now;
                     row.restore(valid.then_some(age));
-                    observe(page, valid);
+                    if valid {
+                        replayed.restored.insert(page);
+                        replayed.invalid.remove(&page);
+                    } else {
+                        future += 1;
+                        replayed.restored.remove(&page);
+                        replayed.invalid.insert(page);
+                    }
                 }
             }
         });
+        future
     }
 
     pub fn recovered_pages(&self, slot: usize, reset: bool) -> (u64, u64) {
@@ -1959,7 +2029,7 @@ impl PageLifecycle {
     ) -> std::io::Result<CheckpointCut> {
         let capture = |ceiling| {
             let mut work = self.checkpoint_state(shard, preparation)?;
-            work.require_repair();
+            work.start_snapshot();
             Ok(work.cut(ceiling))
         };
         self.index.checkpoint_slot_ceiling(preparation, capture)?
@@ -2013,15 +2083,19 @@ impl PageLifecycle {
     pub fn checkpoint_backlog_with(&self, flush: &Flush) -> std::io::Result<CheckpointBacklog> {
         let preparation = flush.preparation();
         let mut backlog = CheckpointBacklog::default();
-        for shard in self
+        for (index, shard) in self
             .index
             .page_work
             .shards
             .get()
             .into_iter()
             .flat_map(|shards| shards.iter())
+            .enumerate()
         {
             flush.check()?;
+            let journal = *self.checkpoints[index]
+                .try_lock()
+                .map_err(|_| std::io::ErrorKind::Interrupted)?;
             let shard = preparation.lock(|| shard.try_lock(), || shard.lock())?;
             for dirty in shard.dirty.values() {
                 backlog.dirty_blocks += dirty.slots.count_ones() as usize;
@@ -2032,7 +2106,8 @@ impl PageLifecycle {
                 );
             }
             backlog.pending_deletions += shard.removed.len();
-            backlog.pending_rebuilds += usize::from(shard.repair.is_some());
+            backlog.pending_rebuilds +=
+                usize::from(shard.repair.is_some() || (journal.generation != 0 && journal.full));
             for since in shard
                 .removed
                 .first_key_value()
@@ -2162,39 +2237,53 @@ impl CheckpointSample {
         membership: u64,
         max_pages: usize,
     ) -> Option<CheckpointBatch> {
-        let removed = work.removed_after(self.address, membership);
-        // Deltas must write later deletions before sampling this address again.
-        if !full && (work.repair.is_some() || removed) {
+        if !full && work.repair.is_some() {
             return None;
         }
-        if full && removed {
-            if let Some(oldest) = work.get(self.slot).map(|group| group.oldest) {
-                work.mark(self.slot, oldest);
-            }
+        #[cfg(test)]
+        if full {
+            work.snapshot_removal_lookups.0 += 1;
+        }
+        let work = &mut *work;
+        let mut removals = work.removals_by_address.get_mut(&self.address);
+        let whole_removed = removals
+            .as_ref()
+            .is_some_and(|removals| removals.whole.latest > membership);
+        if !full && whole_removed {
+            return None;
         }
         let mut batch = CheckpointBatch {
             records: [(0, 0); CHECKPOINT_BATCH],
             len: 0,
             replace: false,
         };
-        let mut work = (full && removed).then_some(work);
-        if let Some(work) = &mut work {
-            work.for_snapshot_removal(self.address, membership, |removal| {
-                if removal.page.is_none() && !removal.covered_by_snapshot {
-                    // An earlier batch may have emitted pages of the retired
-                    // incarnation. Clear them before sampling the refill.
-                    removal.covered_by_snapshot = true;
-                    batch.replace = true;
-                }
-            });
-            if batch.replace {
+        if full && whole_removed {
+            let whole = &mut removals.as_mut().unwrap().whole;
+            if whole.latest > whole.covered_through {
+                // Earlier batches may contain ages of the retired incarnation.
+                whole.covered_through = whole.latest;
+                batch.replace = true;
                 self.next_page = Some(0);
             }
         }
+        let mut reschedule = false;
         let mut pages = rows.iter_from(self.next_page.expect("unfinished sample"));
         for (page, row) in pages.by_ref().take(CHECKPOINT_BATCH) {
+            #[cfg(test)]
+            if full && removals.is_some() {
+                work.snapshot_removal_lookups.1 += 1;
+            }
+            let page_removal = removals
+                .as_mut()
+                .and_then(|removals| removals.pages.get_mut(&page))
+                .filter(|removal| removal.latest > membership);
+            let fenced = whole_removed || page_removal.is_some();
             let dirty = row.state.load(Ordering::Relaxed) & DIRTY != 0;
-            if full && dirty && !removed {
+            reschedule |= fenced && dirty;
+            if !full && fenced {
+                continue;
+            }
+            if full && dirty && !fenced {
                 // The whole shard remains scheduled until the sealed snapshot
                 // is published. Retrying it reads all live ages again.
                 row.state.fetch_and(!DIRTY, Ordering::Relaxed);
@@ -2203,6 +2292,11 @@ impl CheckpointSample {
                 if let Some(age) = row.age() {
                     batch.records[batch.len] = (page, age);
                     batch.len += 1;
+                    if full {
+                        if let Some(removal) = page_removal {
+                            removal.covered_through = removal.latest;
+                        }
+                    }
                     if batch.len == max_pages {
                         break;
                     }
@@ -2210,17 +2304,8 @@ impl CheckpointSample {
             }
         }
         self.next_page = pages.next().map(|(page, _)| page);
-        if let Some(mut work) = work {
-            work.for_snapshot_removal(self.address, membership, |removal| {
-                if let Some(page) = removal.page {
-                    // This emitted age supersedes earlier deletes of the
-                    // same page. A later deletion enters the queue unmarked.
-                    removal.covered_by_snapshot |= batch
-                        .records()
-                        .binary_search_by_key(&page, |&(page, _)| page)
-                        .is_ok();
-                }
-            });
+        if reschedule {
+            work.keep_scheduled(self.slot);
         }
         Some(batch)
     }
@@ -2234,8 +2319,16 @@ impl CheckpointSample {
         max_pages: usize,
     ) -> std::io::Result<Option<CheckpointBatch>> {
         life.checkpoint_pages(self.slot, preparation, |id, rows| {
-            if id != &self.block || !self.incarnation.matches(&rows) {
+            if id != &self.block {
                 return Ok(None);
+            }
+            if !self.incarnation.matches(&rows) {
+                if !full || self.address != Address::of(rows.disk_id(), id) {
+                    return Ok(None);
+                }
+                self.incarnation = PageIncarnation::of(&rows);
+                self.next_page = Some(0);
+                self.resident = rows.len() != 0;
             }
             let work = life.checkpoint_state(disk_shard_key(id), preparation)?;
             Ok(self.read(&rows, work, full, membership, max_pages))
@@ -2255,19 +2348,29 @@ impl CheckpointSample {
                 return Ok(());
             }
             let mut work = life.checkpoint_state(disk_shard_key(id), preparation)?;
-            if work.repair.is_some() || work.removed_after(self.address, membership) {
+            let removals = work.removals_by_address.get(&self.address);
+            if work.repair.is_some()
+                || removals.is_some_and(|removals| removals.whole.latest > membership)
+            {
                 return Ok(());
             }
+            let mut reschedule = false;
             for &(page, age) in records {
                 if let Some(row) = rows.get(page) {
-                    if row.age() == Some(age) {
+                    let fenced = removals
+                        .and_then(|removals| removals.pages.get(&page))
+                        .is_some_and(|removal| removal.latest > membership);
+                    if !fenced && row.age() == Some(age) {
                         row.state.fetch_and(!DIRTY, Ordering::Relaxed);
-                    } else if let Some(oldest) = work.get(self.slot).map(|group| group.oldest) {
+                    } else {
                         // A newer touch on an already-dirty page need not
                         // notify the shard. Keep the block scheduled.
-                        work.mark(self.slot, oldest);
+                        reschedule = true;
                     }
                 }
+            }
+            if reschedule {
+                work.keep_scheduled(self.slot);
             }
             self.clear_summary(&mut work);
             Ok(())
@@ -2768,6 +2871,57 @@ mod tests {
         let replacement = sample(&life, &id, next, false);
         assert_eq!(acknowledge(&life, next, replacement), vec![(last.0, 30)]);
         assert!(!life.checkpoint_start(shard).2);
+    }
+
+    #[test]
+    fn full_checkpoint_removal_lookups_scale_with_sampled_pages() {
+        for (page_count, removals) in [(128, 32), (128, 4096), (1024, 4096)] {
+            let life = PageLifecycle::new();
+            let id = id();
+            let block = life.block(&id);
+            let shard = disk_shard(&id);
+            for page in 0..page_count {
+                block.register_fixture(PageIndex(page), Some(10), 10, true);
+            }
+            let cut = life
+                .start_checkpoint_snapshot(shard, Preparation::Wait)
+                .unwrap();
+            for i in 0..removals {
+                let page = PageIndex(i % (page_count / 2));
+                assert!(life.index.clear_page(&id, page));
+                block.register_fixture(page, Some(20), 20, true);
+            }
+            let batches = sample(&life, &id, cut.membership, true);
+            assert_eq!(batches.len(), page_count as usize / CHECKPOINT_BATCH);
+            assert!(batches.iter().all(|(_, batch)| !batch.replace));
+            let actual: Vec<_> = batches
+                .iter()
+                .flat_map(|(_, batch)| batch.records().iter().copied())
+                .collect();
+            let expected: Vec<_> = (0..page_count)
+                .map(|page| {
+                    (
+                        page,
+                        if page < removals.min(page_count / 2) {
+                            20
+                        } else {
+                            10
+                        },
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected);
+            let work = life.checkpoint_state(shard, Preparation::Wait).unwrap();
+            assert_eq!(work.removed.len(), removals as usize);
+            assert_eq!(
+                work.snapshot_removal_lookups,
+                (batches.len(), page_count as usize)
+            );
+            drop(work);
+            life.finish_checkpoint_snapshot(shard, cut, Preparation::Wait)
+                .unwrap();
+            assert_eq!(life.checkpoint_backlog().pending_deletions, 0);
+        }
     }
 
     #[test]
