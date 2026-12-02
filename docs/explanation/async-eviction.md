@@ -41,9 +41,10 @@ disables that rate limit. MB means 1,000,000 bytes.
   scheduler task label is now `tti_gc` (previously `page_gc`); update queries
   filtering the background-task metrics by that label. Existing `page_gc_*`
   configuration names and shared page-reclamation metrics remain unchanged.
-- **File cleanup** begins with a background pass at startup while the Worker can
-  serve requests. It completes a full disk traversal in resumable slices, then
-  waits `file_cleanup_interval_hours`, independently of TTI GC. Directory iteration
+- **File cleanup** is eligible at startup. The first orphan sweep can finish
+  after the Worker is ready to serve restored data. Each full disk traversal
+  runs in resumable slices, then waits `file_cleanup_interval_hours`,
+  independently of TTI GC. Directory iteration
   streams entries without collecting a global file list; deletion concurrency,
   pacing, and directory/shard gates remain in effect. Failed removals are retried
   on the next pass. Existing deployments that used `page_gc_interval_ms` to tune

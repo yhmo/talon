@@ -296,11 +296,13 @@ under real traffic.
 
 ### page-access-checkpoint-lag
 
-**Alert:** `TalonPageAccessCheckpointLag` (warning) — pending page access changes
-stay older than three configured checkpoint intervals for over two minutes, or
-the namespace goes that long without durable checkpoint progress while dirty
-blocks, deletion records, or shard rebuilds are pending. A restart can recover
-older access times and cause early eviction and extra origin reads.
+`TalonPageAccessCheckpointLag` (warning) fires after two minutes above the
+threshold of three configured checkpoint intervals. Either the oldest pending
+age exceeds the threshold, or dirty blocks, deletion records, or shard rebuilds
+are pending and the time since the last durable checkpoint progress exceeds it.
+Before the first durable checkpoint in a namespace or credential scope, the
+second condition uses worker uptime. A restart can recover older access times
+and cause early eviction and extra origin reads.
 
 1. Check checkpoint error logs and
    `talon_worker_page_access_checkpoint_errors_total` alongside dirty age,

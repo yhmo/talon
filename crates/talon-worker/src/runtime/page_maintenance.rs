@@ -1067,7 +1067,7 @@ impl WorkerRuntime {
             // New members missed by inventory also appear in the dirty walk.
             let life = life.clone();
             cut = flush
-                .blocking(move |flush| life.start_checkpoint_snapshot(shard, flush.preparation()))
+                .blocking(move |flush| life.checkpoint_cut(shard, flush.preparation()))
                 .await?;
         }
         let mut scan = CheckpointScan {
@@ -1252,21 +1252,28 @@ impl WorkerRuntime {
                     break;
                 }
             }
+            #[cfg(test)]
             if full {
-                #[cfg(test)]
                 BEFORE_ACCESS_SNAPSHOT_PUBLISH.with(|probe| {
                     if let Some(probe) = probe.take() {
                         probe();
                     }
                 });
-                let life = life.clone();
-                flush
-                    .blocking(move |flush| {
-                        life.verify_snapshot_cut(shard, cut.membership, flush.preparation())
-                    })
-                    .await?;
             }
-            writer.finish(&mut journal).await?;
+            writer
+                .finish(&mut journal, async {
+                    let life = life.clone();
+                    flush
+                        .blocking(move |flush| {
+                            life.prepare_snapshot_replacement(
+                                shard,
+                                cut.membership,
+                                flush.preparation(),
+                            )
+                        })
+                        .await
+                })
+                .await?;
             if full {
                 #[cfg(test)]
                 AFTER_ACCESS_SNAPSHOT_PUBLISH.with(|probe| {

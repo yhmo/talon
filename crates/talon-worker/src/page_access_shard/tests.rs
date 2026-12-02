@@ -27,7 +27,7 @@ async fn write(
             }
             writer.push_ages(address, pages).await?;
         }
-        writer.finish(state).await
+        writer.finish(state, std::future::ready(Ok(()))).await
     }
     .await;
     writer.record_progress(state);
@@ -278,7 +278,12 @@ async fn writer_probes_the_directory_only_after_slot_admission() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("absent");
     for (full, log_bytes) in [(true, 0), (false, 0), (false, HEADER as u64)] {
-        let slots = Arc::new(Semaphore::new(1));
+        let budget = BackgroundBudget::new(&talon_core::WorkerConfig {
+            background_io_concurrency: 1,
+            background_io_max_mb_per_sec: 1,
+            ..Default::default()
+        });
+        let slots = budget.io_slots();
         let held = slots.try_acquire().unwrap();
         let mode = Flush::shutdown(Instant::now() + Duration::from_secs(2), HEADER);
         let mut state = JournalState {
@@ -291,7 +296,7 @@ async fn writer_probes_the_directory_only_after_slot_admission() {
         BEFORE_DIRECTORY_PROBE.with(|hook| {
             hook.replace(Some(Box::new(|| started.send(()).unwrap())));
         });
-        let open = Writer::open(&dir, SIZE, &mut state, full, &mode, None, &slots);
+        let open = Writer::open(&dir, SIZE, &mut state, full, &mode, Some(&budget), slots);
         tokio::pin!(open);
         assert!(tokio::time::timeout(Duration::from_millis(20), &mut open)
             .await
@@ -301,12 +306,88 @@ async fn writer_probes_the_directory_only_after_slot_admission() {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         );
         assert_eq!(mode.byte_limit(), HEADER);
+        assert_eq!(budget.charged_bytes(), 0);
         drop(held);
         assert!(open.await.unwrap().is_none());
         probe.await.unwrap();
         assert_eq!(mode.byte_limit(), HEADER);
+        assert_eq!(budget.charged_bytes(), 0);
         assert!(!dir.exists());
     }
+}
+
+#[tokio::test]
+async fn new_log_charges_only_after_preparation_and_allowance_check() {
+    use crate::page_access_store::FAIL_CHECKPOINT;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let budget = BackgroundBudget::new(&talon_core::WorkerConfig {
+        background_io_concurrency: 1,
+        background_io_max_mb_per_sec: 1,
+        ..Default::default()
+    });
+    let mut state = JournalState {
+        generation: 1,
+        full: false,
+        ..Default::default()
+    };
+    for bytes in 1..=HEADER {
+        let mode = Flush::shutdown(Instant::now() + Duration::from_secs(2), bytes);
+        let fault = (bytes == HEADER).then_some("before_log_directory_sync");
+        FAIL_CHECKPOINT.with(|checkpoint| checkpoint.set(fault));
+        let result = Writer::open(
+            dir,
+            SIZE,
+            &mut state,
+            false,
+            &mode,
+            Some(&budget),
+            budget.io_slots(),
+        )
+        .await;
+        FAIL_CHECKPOINT.with(|checkpoint| checkpoint.set(None));
+        let error = result.err().expect("no header is admitted");
+        let kind = error.downcast_ref::<io::Error>().unwrap().kind();
+        assert_eq!(
+            kind,
+            if fault.is_some() {
+                io::ErrorKind::Other
+            } else {
+                io::ErrorKind::Interrupted
+            }
+        );
+        assert_eq!(mode.byte_limit(), bytes);
+        assert_eq!(budget.charged_bytes(), 0);
+        assert_eq!(budget.available_io(), 1);
+        assert_eq!(state.log_bytes, 0);
+        assert!(!dir.join(LOG_NAME).exists());
+    }
+
+    let mode = Flush::shutdown(Instant::now() + Duration::from_secs(2), HEADER);
+    let writer = Writer::open(
+        dir,
+        SIZE,
+        &mut state,
+        false,
+        &mode,
+        Some(&budget),
+        budget.io_slots(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(writer.written(), HEADER);
+    assert!(!writer.made_progress());
+    assert_eq!(mode.byte_limit(), 0);
+    assert_eq!(budget.charged_bytes(), HEADER as u64);
+    assert_eq!(budget.available_io(), 1);
+    assert_eq!(state.log_bytes, HEADER as u64);
+    assert_eq!(
+        std::fs::read(dir.join(LOG_NAME)).unwrap(),
+        header(LOG_MAGIC, SIZE, 1)
+    );
 }
 
 #[tokio::test]
@@ -510,7 +591,10 @@ async fn snapshot_streams_through_the_former_shard_size_limit() {
     for seq in 1..=blocks {
         writer.push_ages(address(seq as u64), &pages).await.unwrap();
     }
-    writer.finish(&mut state).await.unwrap();
+    writer
+        .finish(&mut state, std::future::ready(Ok(())))
+        .await
+        .unwrap();
     assert!(state.snapshot_bytes > 64 << 20);
     let mut restored = 0;
     let replayed = recover(dir, SHARD, SIZE, 200, |_, change| {

@@ -527,7 +527,7 @@ pub(crate) struct Writer<'a> {
 
 enum Opened {
     Snapshot(u64, File, tempfile::TempPath),
-    NewLog(OwnedSemaphorePermit),
+    NewLog,
     Append(io::Result<File>),
 }
 
@@ -574,11 +574,10 @@ impl<'a> Writer<'a> {
         let after_create = full
             .then(|| AFTER_TEMP_CREATE.with(|probe| probe.take()))
             .flatten();
-        let io = mode
-            .grant(budget, slots, if initialized { HEADER } else { 0 })
-            .await?;
+        let io = mode.grant(budget, slots, 0).await?;
         let opened = mode
             .blocking(move |flush| {
+                let _io = io;
                 #[cfg(test)]
                 if let Some(probe) = before_probe {
                     probe();
@@ -601,7 +600,7 @@ impl<'a> Writer<'a> {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
                     sync.expect("new log requires directory sync")()?;
-                    Opened::NewLog(io)
+                    Opened::NewLog
                 } else {
                     let file = open_append(&root.join(LOG_NAME), start);
                     if let Some(sync) = sync.filter(|_| file.is_ok()) {
@@ -621,10 +620,14 @@ impl<'a> Writer<'a> {
                 start = 0;
                 (tokio::fs::File::from_std(file), Some(path))
             }
-            Opened::NewLog(io) => {
+            Opened::NewLog => {
+                // Preparation released its slot before this rate wait.
+                if mode.byte_limit() < HEADER {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+                }
+                let _io = mode.grant(budget, slots, HEADER).await?;
                 mode.admit_write(HEADER)?;
                 let file = publish_log(dir, page_size, generation).await?;
-                drop(io);
                 start = HEADER as u64;
                 state.log_bytes = start;
                 (file, None)
@@ -788,7 +791,11 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    pub async fn finish(&mut self, state: &mut JournalState) -> anyhow::Result<()> {
+    pub async fn finish(
+        &mut self,
+        state: &mut JournalState,
+        before_snapshot_replace: impl Future<Output = io::Result<()>>,
+    ) -> anyhow::Result<()> {
         self.flush_frame().await?;
         if self.temp.is_some() {
             self.frame().await?; // Empty frame seals the snapshot.
@@ -799,6 +806,7 @@ impl<'a> Writer<'a> {
             self.mode.admit_write(HEADER)?;
             #[cfg(test)]
             crate::page_access_store::checkpoint_fault("rename")?;
+            before_snapshot_replace.await?;
             let path = self.temp.take().expect("snapshot temp");
             let target = self.dir.join(FILE_NAME);
             let sync = directory_sync(self.dir, "directory_sync");

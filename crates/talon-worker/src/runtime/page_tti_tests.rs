@@ -210,6 +210,193 @@ fn checkpoint_block(shard: usize) -> BlockId {
         .unwrap()
 }
 
+async fn fill_access_log_to_compaction_threshold(r: &WorkerRuntime) -> std::path::PathBuf {
+    use crate::page_access_shard::LOG_NAME;
+
+    r.page_clock.set(10_000);
+    r.serve_range(&request(0, 32)).await.unwrap();
+    assert_eq!(r.checkpoint_access_times().await.blocks, 1);
+    let block = id();
+    let shard = crate::page_lifecycle::disk_shard(&block);
+    let dir = r.paged.as_ref().unwrap().dir_for(&block);
+    let shard_dir = dir.parent().unwrap();
+    let log = shard_dir.join(LOG_NAME);
+    let header_bytes = std::fs::metadata(&log).unwrap().len() as usize;
+    r.page_clock.set(20_000);
+    r.serve_range(&request(0, 16)).await.unwrap();
+    assert_eq!(r.checkpoint_access_times().await.bytes, 35);
+    let mut prefix = std::fs::read(&log).unwrap();
+    let frame = &prefix[header_bytes..];
+    // Use a valid on-disk prefix so shutdown and recovery both exercise it.
+    prefix.extend_from_slice(&frame.repeat((1 << 20) / frame.len()));
+    std::fs::write(log, &prefix).unwrap();
+    let gate = r.page_lifecycle.checkpoint_gate(shard);
+    let mut journal = gate.lock().await;
+    journal.log_bytes = prefix.len() as u64;
+    assert!(journal.compact());
+    assert_eq!(r.page_lifecycle.checkpoint_backlog().pending_rebuilds, 0);
+    shard_dir.to_owned()
+}
+
+#[tokio::test]
+async fn stopping_optional_compaction_before_admission_leaves_shutdown_delta_eligible() {
+    use crate::page_access_shard::{BEFORE_DIRECTORY_PROBE, FILE_NAME, LOG_NAME};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut r = runtime(root.path(), false, 0, 100);
+    r.fallback_background_io = Arc::new(tokio::sync::Semaphore::new(1));
+    let shard_dir = fill_access_log_to_compaction_threshold(&r).await;
+    let block = id();
+    let shard = crate::page_lifecycle::disk_shard(&block);
+    let gate = r.page_lifecycle.checkpoint_gate(shard);
+    let original = *gate.lock().await;
+    let baseline = std::fs::read(shard_dir.join(FILE_NAME)).unwrap();
+    r.page_clock.set(30_000);
+    r.serve_range(&request(0, 16)).await.unwrap();
+
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    for _ in 0..shard {
+        r.checkpoint_periodic(&stopped).await;
+    }
+    let held = r.background_io_slots().try_acquire().unwrap();
+    let (started, probe) = tokio::sync::oneshot::channel();
+    BEFORE_DIRECTORY_PROBE.with(|hook| {
+        hook.replace(Some(Box::new(move || started.send(()).unwrap())));
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(r.checkpoint_periodic(&stopped), async {
+            // The writer takes the probe after capturing the full cut and
+            // before waiting for the held slot.
+            while BEFORE_DIRECTORY_PROBE.with(|hook| hook.borrow().is_some()) {
+                tokio::task::yield_now().await;
+            }
+            stop.send_replace(true);
+        });
+    })
+    .await
+    .unwrap();
+    assert!(probe.await.is_err());
+    tokio::time::timeout(Duration::from_secs(2), r.drain_page_mutations())
+        .await
+        .unwrap();
+    assert_eq!(r.page_lifecycle.checkpoint_backlog().pending_rebuilds, 0);
+    drop(held);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    assert_eq!(r.checkpoint_pages_on_shutdown(deadline, 35).await, 35);
+    assert_eq!(gate.lock().await.generation, original.generation);
+    assert_eq!(
+        std::fs::metadata(shard_dir.join(LOG_NAME)).unwrap().len(),
+        original.log_bytes + 35
+    );
+    assert_eq!(std::fs::read(shard_dir.join(FILE_NAME)).unwrap(), baseline);
+    drop(r);
+    let reopened = runtime(root.path(), false, 0, 100);
+    assert_eq!(
+        reopened.page_lifecycle.block(&block).last_access(0),
+        Some(30_000)
+    );
+}
+
+#[tokio::test]
+async fn stopping_optional_compaction_after_sampling_requires_full_retry() {
+    use super::page_maintenance::BEFORE_ACCESS_SNAPSHOT_PUBLISH;
+    use crate::page_access_shard::{FILE_NAME, LOG_NAME};
+
+    let root = tempfile::tempdir().unwrap();
+    let r = runtime(root.path(), false, 0, 100);
+    let shard_dir = fill_access_log_to_compaction_threshold(&r).await;
+    let block = id();
+    let shard = crate::page_lifecycle::disk_shard(&block);
+    let gate = r.page_lifecycle.checkpoint_gate(shard);
+    let generation = gate.lock().await.generation;
+    let baseline = std::fs::read(shard_dir.join(FILE_NAME)).unwrap();
+    let log = std::fs::read(shard_dir.join(LOG_NAME)).unwrap();
+    r.page_clock.set(30_000);
+    r.serve_range(&request(0, 16)).await.unwrap();
+
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    for _ in 0..shard {
+        r.checkpoint_periodic(&stopped).await;
+    }
+    let life = r.page_lifecycle.clone();
+    BEFORE_ACCESS_SNAPSHOT_PUBLISH.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            assert_eq!(life.checkpoint_backlog().pending_rebuilds, 1);
+            stop.send_replace(true);
+        })));
+    });
+    r.checkpoint_periodic(&stopped).await;
+    assert!(*stopped.borrow());
+
+    // A subsequent touch must not authorize a delta after a partial full scan.
+    r.page_clock.set(40_000);
+    r.serve_range(&request(16, 16)).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    assert_eq!(r.checkpoint_pages_on_shutdown(deadline, 1024).await, 0);
+    assert_eq!(std::fs::read(shard_dir.join(FILE_NAME)).unwrap(), baseline);
+    assert_eq!(std::fs::read(shard_dir.join(LOG_NAME)).unwrap(), log);
+    let saved = r.checkpoint_access_times().await;
+    assert_eq!((saved.blocks, saved.failures), (1, 0));
+    assert_ne!(gate.lock().await.generation, generation);
+    assert_eq!(r.page_lifecycle.checkpoint_backlog().pending_rebuilds, 0);
+    drop(r);
+    let state = runtime(root.path(), false, 0, 100)
+        .page_lifecycle
+        .block(&block);
+    assert_eq!(
+        (state.last_access(0), state.last_access(1)),
+        (Some(30_000), Some(40_000))
+    );
+}
+
+#[tokio::test]
+async fn removal_before_first_full_dirty_clear_keeps_the_captured_cut_valid() {
+    use super::page_maintenance::BEFORE_ACCESS_SAMPLE;
+    use crate::page_access_shard;
+
+    let root = tempfile::tempdir().unwrap();
+    let r = runtime(root.path(), false, 0, 100);
+    let shard_dir = fill_access_log_to_compaction_threshold(&r).await;
+    let block = id();
+    let shard = crate::page_lifecycle::disk_shard(&block);
+    let gate = r.page_lifecycle.checkpoint_gate(shard);
+    let generation = gate.lock().await.generation;
+    r.page_clock.set(30_000);
+    r.serve_range(&request(0, 16)).await.unwrap();
+
+    let owner = r.clone();
+    BEFORE_ACCESS_SAMPLE.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            assert_eq!(
+                owner.page_lifecycle.checkpoint_backlog().pending_rebuilds,
+                0
+            );
+            let page = PageIndex(1);
+            owner
+                .paged
+                .as_ref()
+                .unwrap()
+                .evict_page(&id(), page)
+                .unwrap();
+            assert!(owner.index.clear_page(&id(), page));
+        })));
+    });
+    let saved = r.checkpoint_access_times().await;
+    assert_eq!((saved.blocks, saved.failures), (1, 0));
+    assert_ne!(gate.lock().await.generation, generation);
+    let pending = r.page_lifecycle.checkpoint_backlog();
+    assert_eq!(
+        (pending.pending_deletions, pending.pending_rebuilds),
+        (1, 0)
+    );
+    let replay = page_access_shard::load(&shard_dir, shard, 16, 30_000).unwrap();
+    assert_eq!(
+        replay.records[&page_access_shard::standalone(&block)].records,
+        [(0, 30_000)].into()
+    );
+}
+
 #[tokio::test]
 async fn periodic_stop_finishes_snapshot_publication_and_retirement() {
     use super::page_maintenance::{AFTER_ACCESS_SNAPSHOT_PUBLISH, BEFORE_ACCESS_SNAPSHOT_PUBLISH};
@@ -403,6 +590,7 @@ fn periodic_stop_does_not_join_delta_acknowledgement_without_frame_io() {
 
 #[tokio::test]
 async fn matching_log_failure_keeps_the_durable_snapshot_and_schedules_repair() {
+    use super::page_maintenance::BEFORE_ACCESS_SNAPSHOT_PUBLISH;
     use crate::page_access_shard::{self, FILE_NAME, LOG_NAME};
     use crate::page_access_store::FAIL_CHECKPOINT;
 
@@ -410,11 +598,7 @@ async fn matching_log_failure_keeps_the_durable_snapshot_and_schedules_repair() 
     let r = runtime(root.path(), false, 0, 100);
     let block = id();
     let shard = crate::page_lifecycle::disk_shard(&block);
-    r.page_clock.set(10_000);
-    r.serve_range(&request(0, 16)).await.unwrap();
-    assert_eq!(r.checkpoint_access_times().await.blocks, 1);
-    let dir = r.paged.as_ref().unwrap().dir_for(&block);
-    let shard_dir = dir.parent().unwrap();
+    let shard_dir = fill_access_log_to_compaction_threshold(&r).await;
     let log = shard_dir.join(LOG_NAME);
     let old_log = std::fs::read(&log).unwrap();
     let old_generation = r
@@ -424,9 +608,28 @@ async fn matching_log_failure_keeps_the_durable_snapshot_and_schedules_repair() 
         .await
         .generation;
 
-    r.page_clock.set(20_000);
-    r.serve_range(&request(0, 16)).await.unwrap();
-    r.page_lifecycle.begin_checkpoint_snapshot(shard);
+    // An ordinary removal schedules compaction without dirtying any page.
+    r.page_clock.set(30_000);
+    r.paged
+        .as_ref()
+        .unwrap()
+        .evict_page(&block, PageIndex(1))
+        .unwrap();
+    assert!(r.index.clear_page(&block, PageIndex(1)));
+    let life = r.page_lifecycle.clone();
+    BEFORE_ACCESS_SNAPSHOT_PUBLISH.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            let backlog = life.checkpoint_backlog();
+            assert_eq!(
+                (
+                    backlog.dirty_blocks,
+                    backlog.pending_deletions,
+                    backlog.pending_rebuilds
+                ),
+                (0, 1, 0)
+            );
+        })));
+    });
     FAIL_CHECKPOINT.with(|fault| fault.set(Some("after_log_rename")));
     let failed = r.checkpoint_access_times().await;
     FAIL_CHECKPOINT.with(|fault| fault.set(None));
@@ -435,7 +638,7 @@ async fn matching_log_failure_keeps_the_durable_snapshot_and_schedules_repair() 
         failed.bytes,
         std::fs::metadata(shard_dir.join(FILE_NAME)).unwrap().len()
     );
-    assert_eq!(r.page_gc_metrics.checkpoint_at.get(), 20.0);
+    assert_eq!(r.page_gc_metrics.checkpoint_at.get(), 30.0);
     assert_eq!(r.page_gc_metrics.pending_rebuilds.get(), 1.0);
     assert_eq!(
         r.page_lifecycle
@@ -445,17 +648,27 @@ async fn matching_log_failure_keeps_the_durable_snapshot_and_schedules_repair() 
             .generation,
         old_generation
     );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    assert_eq!(r.checkpoint_pages_on_shutdown(deadline, 1024).await, 0);
 
     // Without a synced matching-log rename, the old log may survive.
     std::fs::write(&log, old_log).unwrap();
-    let replay = page_access_shard::load(shard_dir, shard, 16, 20_000).unwrap();
+    let replay = page_access_shard::load(&shard_dir, shard, 16, 30_000).unwrap();
     assert_eq!(replay.journal.log_bytes, 0);
+    assert_ne!(replay.journal.generation, old_generation);
     assert_eq!(
-        replay.records[&page_access_shard::standalone(&block)].records[&0],
-        20_000
+        replay.records[&page_access_shard::standalone(&block)].records,
+        [(0, 20_000)].into()
     );
     assert_eq!(r.checkpoint_access_times().await.blocks, 1);
     assert_eq!(r.page_gc_metrics.pending_rebuilds.get(), 0.0);
+    assert_eq!(
+        page_access_shard::load(&shard_dir, shard, 16, 30_000)
+            .unwrap()
+            .journal
+            .log_bytes,
+        20
+    );
 }
 
 #[tokio::test]
@@ -1783,24 +1996,27 @@ async fn orphan_cleanup_waits_for_active_checkpoint_and_commit_gate() {
 #[tokio::test]
 async fn stopped_checkpoint_leaves_private_file_for_admitted_orphan_cleanup() {
     use super::page_maintenance::BEFORE_ACCESS_SAMPLE;
-    use crate::page_access_shard::{self, FILE_NAME, TEMP_PREFIX};
+    use crate::page_access_shard::{FILE_NAME, TEMP_PREFIX};
     use std::{cell::RefCell, rc::Rc};
 
     let root = tempfile::tempdir().unwrap();
     let mut r = runtime(root.path(), false, 0, 100);
     r.fallback_background_io = Arc::new(tokio::sync::Semaphore::new(1));
-    let block = checkpoint_block(0);
+    let block = id();
+    let shard = crate::page_lifecycle::disk_shard(&block);
     r.page_clock.set(10_000);
-    r.commit_fetched_page(&block, PageIndex(0), 4096, Bytes::from_static(&[8; 16]))
-        .await
-        .unwrap();
+    let payload = r.serve_range(&request(0, 16)).await.unwrap();
     assert_eq!(r.checkpoint_access_times().await.blocks, 1);
-    let dir = r.paged.as_ref().unwrap().root().join("00");
+    let dir = r.paged.as_ref().unwrap().dir_for(&block);
+    let dir = dir.parent().unwrap();
     let saved = dir.join(FILE_NAME);
     let baseline = std::fs::read(&saved).unwrap();
-    r.page_lifecycle.begin_checkpoint_snapshot(0);
+    r.page_lifecycle.begin_checkpoint_snapshot(shard);
 
     let (stop, stopped) = tokio::sync::watch::channel(false);
+    for _ in 0..shard {
+        r.checkpoint_periodic(&stopped).await;
+    }
     let slots = r.background_io_slots().clone();
     let held = Rc::new(RefCell::new(None));
     let hold_at_sample = held.clone();
@@ -1834,6 +2050,12 @@ async fn stopped_checkpoint_leaves_private_file_for_admitted_orphan_cleanup() {
                 .starts_with(TEMP_PREFIX)
         })
         .expect("the stopped snapshot is an orphan");
+    drop(held.borrow_mut().take().unwrap());
+    drop(r);
+
+    let mut r = runtime(root.path(), false, 0, 100);
+    r.fallback_background_io = Arc::new(tokio::sync::Semaphore::new(1));
+    let held = r.background_io_slots().try_acquire().unwrap();
     let cleanup = r.cleanup_page_files_once();
     tokio::pin!(cleanup);
     assert!(
@@ -1843,12 +2065,14 @@ async fn stopped_checkpoint_leaves_private_file_for_admitted_orphan_cleanup() {
     );
     assert!(orphan.exists());
     assert_eq!(std::fs::read(&saved).unwrap(), baseline);
-    let restored = page_access_shard::load(&dir, 0, 16, 20_000).unwrap();
-    assert_eq!(
-        restored.records[&page_access_shard::standalone(&block)].records,
-        [(0, 10_000)].into()
-    );
-    drop(held.borrow_mut().take().unwrap());
+    assert_eq!(r.page_lifecycle.block(&block).last_access(0), Some(10_000));
+    assert!(matches!(
+        r.serve(&request(0, 16)).await.unwrap(),
+        ServeOutcome::Sendfile(_)
+    ));
+    assert_eq!(r.serve_range(&request(0, 16)).await.unwrap(), payload);
+    assert!(orphan.exists());
+    drop(held);
     let cleanup = tokio::time::timeout(Duration::from_secs(2), cleanup)
         .await
         .unwrap();
@@ -2921,7 +3145,10 @@ async fn recovered_age_superseded_by_a_valid_delta_does_not_schedule_a_rewrite()
         .unwrap();
     writer.flush_frame().await.unwrap();
     writer.push_ages(address, &[(0, 20_000)]).await.unwrap();
-    writer.finish(&mut state).await.unwrap();
+    writer
+        .finish(&mut state, std::future::ready(Ok(())))
+        .await
+        .unwrap();
     drop(writer);
     drop(state);
     drop(r);
@@ -3591,7 +3818,10 @@ async fn standalone_replay_resets_only_restored_rows_and_keeps_the_verified_pref
         .await
         .unwrap();
     writer.push_tombstone(addr, Some(6)).await.unwrap();
-    writer.finish(&mut state).await.unwrap();
+    writer
+        .finish(&mut state, std::future::ready(Ok(())))
+        .await
+        .unwrap();
     drop(writer);
     drop(state);
     drop(r);
