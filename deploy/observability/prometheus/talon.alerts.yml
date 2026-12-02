@@ -180,7 +180,7 @@ groups:
             )
             and (
               ((time() - talon_worker_page_access_checkpoint_timestamp_seconds > 3 * talon_worker_page_access_checkpoint_interval_seconds) and (talon_worker_page_access_checkpoint_timestamp_seconds > 0))
-              or ((talon_worker_process_uptime_seconds > ignoring(namespace) group_right() (3 * talon_worker_page_access_checkpoint_interval_seconds)) and (talon_worker_page_access_checkpoint_timestamp_seconds == 0))
+              or ((talon_worker_process_uptime_seconds > ignoring(namespace, access_scope) group_right() (3 * talon_worker_page_access_checkpoint_interval_seconds)) and (talon_worker_page_access_checkpoint_timestamp_seconds == 0))
             )
           )
         for: 2m

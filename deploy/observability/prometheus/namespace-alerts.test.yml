@@ -24,6 +24,22 @@ tests:
         values: '0+0x20'
       - series: 'talon_worker_page_access_oldest_dirty_seconds{instance="worker-1",job="talon-worker",namespace="z"}'
         values: '0+0x20'
+      - series: 'talon_worker_page_access_checkpoint_interval_seconds{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-deletion"}'
+        values: '60+0x20'
+      - series: 'talon_worker_page_access_checkpoint_timestamp_seconds{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-deletion"}'
+        values: '0+0x20'
+      - series: 'talon_worker_page_access_oldest_dirty_seconds{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-deletion"}'
+        values: '0+0x20'
+      - series: 'talon_worker_page_access_pending_deletions{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-deletion"}'
+        values: '1+0x20'
+      - series: 'talon_worker_page_access_checkpoint_interval_seconds{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-rebuild"}'
+        values: '60+0x20'
+      - series: 'talon_worker_page_access_checkpoint_timestamp_seconds{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-rebuild"}'
+        values: '0+0x20'
+      - series: 'talon_worker_page_access_oldest_dirty_seconds{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-rebuild"}'
+        values: '0+0x20'
+      - series: 'talon_worker_page_access_pending_rebuild_shards{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-rebuild"}'
+        values: '1+0x20'
       - series: 'talon_worker_page_cleanup_scan_timestamp_seconds{instance="worker-1",job="talon-worker",namespace="a"}'
         values: '0+0x20'
       - series: 'talon_worker_page_cleanup_scan_timestamp_seconds{instance="worker-1",job="talon-worker",namespace="z"}'
@@ -36,6 +52,28 @@ tests:
               instance: worker-1
               job: talon-worker
               namespace: a
+              severity: warning
+              component: worker
+            exp_annotations:
+              summary: Page access checkpoints lag on worker-1
+              description: 'Access records remain unsaved beyond three checkpoint periods; restart can cause early eviction and origin traffic. Check disk space, permissions and I/O latency.'
+              runbook_url: https://github.com/milvus-io/talon/blob/main/docs/operations/runbook.md#page-access-checkpoint-lag
+          - exp_labels:
+              instance: worker-1
+              job: talon-worker
+              namespace: a
+              access_scope: credential-deletion
+              severity: warning
+              component: worker
+            exp_annotations:
+              summary: Page access checkpoints lag on worker-1
+              description: 'Access records remain unsaved beyond three checkpoint periods; restart can cause early eviction and origin traffic. Check disk space, permissions and I/O latency.'
+              runbook_url: https://github.com/milvus-io/talon/blob/main/docs/operations/runbook.md#page-access-checkpoint-lag
+          - exp_labels:
+              instance: worker-1
+              job: talon-worker
+              namespace: a
+              access_scope: credential-rebuild
               severity: warning
               component: worker
             exp_annotations:

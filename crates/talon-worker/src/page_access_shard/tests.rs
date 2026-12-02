@@ -17,8 +17,9 @@ async fn write(
     groups: &[Group<'_>],
 ) -> anyhow::Result<()> {
     let slots = Arc::new(Semaphore::new(1));
-    let mut writer =
-        Writer::open(dir, SIZE, state, full, &Flush::Periodic(None), None, &slots).await?;
+    let mut writer = Writer::open(dir, SIZE, state, full, &Flush::Periodic(None), None, &slots)
+        .await?
+        .expect("test shard directory exists");
     let result = async {
         for &(address, replace, pages) in groups {
             if replace {
@@ -146,7 +147,11 @@ fn full_writer_open_cancels_queued_creation_and_joins_started_creation() {
                 io::ErrorKind::Interrupted
             );
             assert_eq!(slots.available_permits(), 1);
-            assert_eq!(root.path().read_dir().unwrap().count(), 0);
+            assert_eq!(
+                root.path().read_dir().unwrap().count(),
+                usize::from(!queued),
+                "only a started open can leave an orphan"
+            );
         });
     }
 }
@@ -268,55 +273,40 @@ fn append_preparation_discards_queued_directory_sync_and_joins_started_sync() {
 }
 
 #[tokio::test]
-async fn stopping_snapshot_offloads_unlink_and_preserves_the_previous_baseline() {
-    use std::{sync::mpsc, time::Duration};
-
+async fn writer_probes_the_directory_only_after_slot_admission() {
+    use std::time::Duration;
     let root = tempfile::tempdir().unwrap();
-    let dir = root.path();
-    let key = address(1);
-    let mut state = JournalState::default();
-    write(dir, &mut state, true, &[(key, false, &[(0, 100)])])
-        .await
-        .unwrap();
-    let (stop, stopped) = watch::channel(false);
-    let mode = Flush::Periodic(Some(stopped));
-    let slots = Arc::new(Semaphore::new(1));
-    let mut writer = Writer::open(dir, SIZE, &mut state, true, &mode, None, &slots)
-        .await
-        .unwrap();
-    let tmp = writer.temp.0.as_ref().unwrap().to_path_buf();
-    let (ready, entered) = tokio::sync::oneshot::channel();
-    let (release, held) = mpsc::channel();
-    BEFORE_TEMP_UNLINK.with(|probe| {
-        probe.replace(Some(Box::new(move || {
-            ready.send(std::thread::current().id()).unwrap();
-            held.recv_timeout(Duration::from_secs(5)).unwrap();
-        })));
-    });
-    stop.send(true).unwrap();
-    let error = writer.finish(&mut state).await.unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::Interrupted
-    );
-    drop(writer);
-    let unlink_thread = tokio::time::timeout(Duration::from_secs(2), entered)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_ne!(unlink_thread, std::thread::current().id());
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    assert!(tmp.exists(), "the timer must fire while unlink is held");
-    let reopened = load(dir, SHARD, SIZE, 200).unwrap();
-    assert_eq!(reopened.records[&key].records[&0], 100);
-    release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while tmp.exists() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let dir = root.path().join("absent");
+    for (full, log_bytes) in [(true, 0), (false, 0), (false, HEADER as u64)] {
+        let slots = Arc::new(Semaphore::new(1));
+        let held = slots.try_acquire().unwrap();
+        let mode = Flush::shutdown(Instant::now() + Duration::from_secs(2), HEADER);
+        let mut state = JournalState {
+            generation: 1,
+            log_bytes,
+            full: false,
+            ..Default::default()
+        };
+        let (started, mut probe) = tokio::sync::oneshot::channel();
+        BEFORE_DIRECTORY_PROBE.with(|hook| {
+            hook.replace(Some(Box::new(|| started.send(()).unwrap())));
+        });
+        let open = Writer::open(&dir, SIZE, &mut state, full, &mode, None, &slots);
+        tokio::pin!(open);
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut open)
+            .await
+            .is_err());
+        assert_eq!(
+            probe.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        assert_eq!(mode.byte_limit(), HEADER);
+        drop(held);
+        assert!(open.await.unwrap().is_none());
+        probe.await.unwrap();
+        assert_eq!(mode.byte_limit(), HEADER);
+        assert!(!dir.exists());
+    }
 }
 
 #[tokio::test]
@@ -513,6 +503,7 @@ async fn snapshot_streams_through_the_former_shard_size_limit() {
         &slots,
     )
     .await
+    .unwrap()
     .unwrap();
     let pages: Vec<_> = (0..4096).map(|page| (page, 100)).collect();
     let blocks = (64 << 20) / (pages.len() * PAGE_BYTES) + 1;

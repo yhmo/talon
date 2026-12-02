@@ -510,7 +510,7 @@ fn groups(
 pub(crate) struct Writer<'a> {
     dir: &'a Path,
     file: tokio::fs::File,
-    temp: SnapshotTemp,
+    temp: Option<tempfile::TempPath>,
     start: u64,
     end: u64,
     body: Vec<u8>,
@@ -525,23 +525,10 @@ pub(crate) struct Writer<'a> {
     snapshot_durable: bool,
 }
 
-#[derive(Default)]
-struct SnapshotTemp(Option<tempfile::TempPath>);
-
-impl Drop for SnapshotTemp {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            #[cfg(test)]
-            let before_unlink = BEFORE_TEMP_UNLINK.with(|probe| probe.take());
-            tokio::task::spawn_blocking(move || {
-                #[cfg(test)]
-                if let Some(probe) = before_unlink {
-                    probe();
-                }
-                drop(path);
-            });
-        }
-    }
+enum Opened {
+    Snapshot(u64, File, tempfile::TempPath),
+    NewLog(OwnedSemaphorePermit),
+    Append(io::Result<File>),
 }
 
 #[cfg(test)]
@@ -551,7 +538,7 @@ type BlockingProbe = Box<dyn FnOnce() + Send>;
 thread_local! {
     static AFTER_TEMP_CREATE: std::cell::RefCell<Option<BlockingProbe>> =
         const { std::cell::RefCell::new(None) };
-    static BEFORE_TEMP_UNLINK: std::cell::RefCell<Option<BlockingProbe>> =
+    pub(crate) static BEFORE_DIRECTORY_PROBE: std::cell::RefCell<Option<BlockingProbe>> =
         const { std::cell::RefCell::new(None) };
     pub(crate) static BEFORE_DIRECTORY_SYNC: std::cell::RefCell<Option<BlockingProbe>> =
         const { std::cell::RefCell::new(None) };
@@ -566,24 +553,40 @@ impl<'a> Writer<'a> {
         mode: &'a Flush,
         budget: Option<&'a BackgroundBudget>,
         slots: &'a Arc<Semaphore>,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<Option<Self>> {
         let mut generation = state.generation;
-        let mut temp = SnapshotTemp::default();
         let mut start = state.log_bytes;
         let initialized = !full && start == 0;
-        if initialized && mode.byte_limit() < HEADER {
-            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
-        }
+        let root = dir.to_owned();
+        let sync = if initialized {
+            // Make the recovered snapshot's directory entry durable before
+            // replacing the previous generation's log.
+            Some(directory_sync(dir, "before_log_directory_sync"))
+        } else if !full && state.recovered_log_needs_sync {
+            // A matching log can survive restart before its directory sync.
+            Some(directory_sync(dir, "recovered_log_directory_sync"))
+        } else {
+            None
+        };
+        #[cfg(test)]
+        let before_probe = BEFORE_DIRECTORY_PROBE.with(|probe| probe.take());
+        #[cfg(test)]
+        let after_create = full
+            .then(|| AFTER_TEMP_CREATE.with(|probe| probe.take()))
+            .flatten();
         let io = mode
             .grant(budget, slots, if initialized { HEADER } else { 0 })
             .await?;
-        let file = if full {
-            let root = dir.to_owned();
-            #[cfg(test)]
-            let after_create = AFTER_TEMP_CREATE.with(|probe| probe.take());
-            let (id, file, path) = mode
-                .blocking(move |flush| {
-                    let _io = io;
+        let opened = mode
+            .blocking(move |flush| {
+                #[cfg(test)]
+                if let Some(probe) = before_probe {
+                    probe();
+                }
+                if !root.try_exists()? {
+                    return Ok(None);
+                }
+                let opened = if full {
                     let id = next_generation(&root.join(LOG_NAME), generation)?;
                     flush.check()?;
                     let (file, path) = temporary(&root)?;
@@ -592,58 +595,47 @@ impl<'a> Writer<'a> {
                         probe();
                     }
                     flush.check()?;
-                    Ok((id, file, SnapshotTemp(Some(path))))
-                })
-                .await?;
-            generation = id;
-            temp = path;
-            start = 0;
-            tokio::fs::File::from_std(file)
-        } else if initialized {
-            // Make the recovered snapshot's directory entry durable before
-            // replacing the previous generation's log.
-            let sync = directory_sync(dir, "before_log_directory_sync");
-            let io = mode
-                .blocking(move |_| {
-                    sync()?;
-                    Ok(io)
-                })
-                .await?;
-            mode.admit_write(HEADER)?;
-            let file = publish_log(dir, page_size, generation).await?;
-            drop(io);
-            start = HEADER as u64;
-            state.log_bytes = start;
-            file
-        } else {
-            let path = dir.join(LOG_NAME);
-            // A matching log can survive a restart after rename and before
-            // directory sync. An interrupted barrier leaves it pending.
-            let sync = state
-                .recovered_log_needs_sync
-                .then(|| directory_sync(dir, "recovered_log_directory_sync"));
-            let opened = mode
-                .blocking(move |_| {
-                    let _io = io;
-                    let file = match open_append(&path, start) {
-                        Ok(file) => file,
-                        Err(error) => return Ok(Err(error)),
-                    };
-                    if let Some(sync) = sync {
+                    Opened::Snapshot(id, file, path)
+                } else if initialized {
+                    if flush.byte_limit() < HEADER {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    sync.expect("new log requires directory sync")()?;
+                    Opened::NewLog(io)
+                } else {
+                    let file = open_append(&root.join(LOG_NAME), start);
+                    if let Some(sync) = sync.filter(|_| file.is_ok()) {
                         sync()?;
                     }
-                    Ok(Ok(file))
-                })
-                .await?;
-            match opened {
-                Ok(file) => {
-                    state.recovered_log_needs_sync = false;
-                    tokio::fs::File::from_std(file)
-                }
-                Err(error) => {
-                    state.full = true;
-                    return Err(error.into());
-                }
+                    Opened::Append(file)
+                };
+                Ok(Some(opened))
+            })
+            .await?;
+        let Some(opened) = opened else {
+            return Ok(None);
+        };
+        let (file, temp) = match opened {
+            Opened::Snapshot(id, file, path) => {
+                generation = id;
+                start = 0;
+                (tokio::fs::File::from_std(file), Some(path))
+            }
+            Opened::NewLog(io) => {
+                mode.admit_write(HEADER)?;
+                let file = publish_log(dir, page_size, generation).await?;
+                drop(io);
+                start = HEADER as u64;
+                state.log_bytes = start;
+                (file, None)
+            }
+            Opened::Append(Ok(file)) => {
+                state.recovered_log_needs_sync = false;
+                (tokio::fs::File::from_std(file), None)
+            }
+            Opened::Append(Err(error)) => {
+                state.full = true;
+                return Err(error.into());
             }
         };
         let mut writer = Self {
@@ -668,7 +660,7 @@ impl<'a> Writer<'a> {
                 .write(&header(SNAPSHOT_MAGIC, page_size, generation))
                 .await?;
         }
-        Ok(writer)
+        Ok(Some(writer))
     }
 
     pub async fn push_ages(
@@ -798,7 +790,7 @@ impl<'a> Writer<'a> {
 
     pub async fn finish(&mut self, state: &mut JournalState) -> anyhow::Result<()> {
         self.flush_frame().await?;
-        if self.temp.0.is_some() {
+        if self.temp.is_some() {
             self.frame().await?; // Empty frame seals the snapshot.
             let _io = self.mode.grant(self.budget, self.slots, HEADER).await?;
             #[cfg(test)]
@@ -807,7 +799,7 @@ impl<'a> Writer<'a> {
             self.mode.admit_write(HEADER)?;
             #[cfg(test)]
             crate::page_access_store::checkpoint_fault("rename")?;
-            let path = self.temp.0.take().expect("snapshot temp");
+            let path = self.temp.take().expect("snapshot temp");
             let target = self.dir.join(FILE_NAME);
             let sync = directory_sync(self.dir, "directory_sync");
             tokio::task::spawn_blocking(move || {
@@ -853,8 +845,11 @@ impl<'a> Writer<'a> {
 }
 
 fn temporary(dir: &Path) -> io::Result<(File, tempfile::TempPath)> {
+    // The budgeted orphan sweep owns reclamation, including exits before
+    // publication and failed renames.
     tempfile::Builder::new()
         .prefix(TEMP_PREFIX)
+        .disable_cleanup(true)
         .tempfile_in(dir)
         .map(|temp| temp.into_parts())
 }

@@ -1028,6 +1028,7 @@ struct RemovalRevisions {
 struct AddressRemovals {
     whole: RemovalRevisions,
     pages: HashMap<u32, RemovalRevisions>,
+    deferred_at: u64,
 }
 
 impl AddressRemovals {
@@ -1531,6 +1532,9 @@ pub(crate) struct PageLifecycle {
     index: Arc<crate::BlockIndex>,
     gates: Arc<MutationGates>,
     checkpoints: Vec<Arc<tokio::sync::Mutex<JournalState>>>,
+    // Append failure is published under the journal gate, independently of
+    // lifecycle locks that a final flush may only try to acquire.
+    invalidated_journals: [arc_swap::ArcSwapOption<Instant>; SHARDS],
     #[cfg(test)]
     pub replay_row_lookups: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -1570,6 +1574,7 @@ impl PageLifecycle {
         Self {
             index,
             checkpoints: (0..SHARDS).map(|_| Arc::default()).collect(),
+            invalidated_journals: std::array::from_fn(|_| Default::default()),
             #[cfg(test)]
             replay_row_lookups: Default::default(),
             #[cfg(test)]
@@ -1793,7 +1798,14 @@ impl PageLifecycle {
         shard: usize,
         preparation: Preparation,
     ) -> std::io::Result<CheckpointCut> {
-        let capture = |ceiling| Ok(self.checkpoint_state(shard, preparation)?.cut(ceiling));
+        let capture = |ceiling| {
+            let mut cut = self.checkpoint_state(shard, preparation)?.cut(ceiling);
+            if self.invalidated_journals[shard].load().is_some() {
+                cut.snapshot_required = true;
+                cut.dirty = true;
+            }
+            Ok(cut)
+        };
         self.index.checkpoint_slot_ceiling(preparation, capture)?
     }
 
@@ -2012,6 +2024,10 @@ impl PageLifecycle {
             .expect("startup owns access recovery") = journal;
     }
 
+    pub fn invalidate_checkpoint_journal(&self, shard: usize) {
+        self.invalidated_journals[shard].store(Some(Arc::new(Instant::now())));
+    }
+
     pub fn begin_checkpoint_snapshot(&self, shard: usize) {
         self.index
             .page_work
@@ -2051,6 +2067,7 @@ impl PageLifecycle {
         preparation: Preparation,
     ) -> std::io::Result<()> {
         let mut work = self.checkpoint_state(shard, preparation)?;
+        self.invalidated_journals[shard].store(None);
         if work
             .repair
             .is_some_and(|(revision, _)| revision <= cut.membership)
@@ -2086,10 +2103,8 @@ impl PageLifecycle {
             .enumerate()
         {
             flush.check()?;
-            let journal = *self.checkpoints[index]
-                .try_lock()
-                .map_err(|_| std::io::ErrorKind::Interrupted)?;
             let shard = preparation.lock(|| shard.try_lock(), || shard.lock())?;
+            let invalidated = self.invalidated_journals[index].load();
             for dirty in shard.dirty.values() {
                 backlog.dirty_blocks += dirty.slots.count_ones() as usize;
                 backlog.oldest_dirty = Some(
@@ -2100,13 +2115,14 @@ impl PageLifecycle {
             }
             backlog.pending_deletions += shard.removed.len();
             backlog.pending_rebuilds +=
-                usize::from(shard.repair.is_some() || (journal.generation != 0 && journal.full));
+                usize::from(shard.repair.is_some() || invalidated.is_some());
             for since in shard
                 .removed
                 .first_key_value()
                 .map(|(_, removal)| removal.since)
                 .into_iter()
                 .chain(shard.repair.map(|(_, since)| since))
+                .chain(invalidated.as_deref().copied())
             {
                 backlog.oldest_structural = Some(
                     backlog
@@ -2253,17 +2269,25 @@ impl CheckpointSample {
             replace: false,
         };
         if full && whole_removed {
-            let whole = &mut removals.as_mut().unwrap().whole;
-            if whole.latest > whole.covered_through {
-                // One replacement can discard the earlier batches. A second
-                // would rewind again, so abandon the unsealed cut and retry
-                // this shard in the next pass.
+            let removals = removals.as_mut().unwrap();
+            let whole = &mut removals.whole;
+            if removals.deferred_at <= membership && whole.latest > whole.covered_through {
                 if whole.covered_through > membership {
-                    return Err(std::io::ErrorKind::Interrupted.into());
+                    // A second replacement ends this address with an empty
+                    // group. The rest of the shard can still be sealed.
+                    removals.deferred_at = whole.latest;
                 }
                 whole.covered_through = whole.latest;
                 batch.replace = true;
                 self.next_page = Some(0);
+            }
+            if removals.deferred_at > membership {
+                // A later slot can expose the same persistent address. Keep
+                // its refill scheduled without extending the reset's coverage.
+                self.next_page = None;
+                self.resident = false;
+                work.keep_scheduled(self.slot);
+                return Ok(Some(batch));
             }
         }
         let mut reschedule = false;

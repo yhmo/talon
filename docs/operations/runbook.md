@@ -298,19 +298,26 @@ under real traffic.
 
 **Alert:** `TalonPageAccessCheckpointLag` (warning) — pending page access changes
 stay older than three configured checkpoint intervals for over two minutes, or
-the namespace goes that long without a successful checkpoint while dirty
+the namespace goes that long without durable checkpoint progress while dirty
 blocks, deletion records, or shard rebuilds are pending. A restart can recover
 older access times and cause early eviction and extra origin reads.
 
 1. Check checkpoint error logs and
    `talon_worker_page_access_checkpoint_errors_total` alongside dirty age,
    `talon_worker_page_access_pending_deletions`,
-   `talon_worker_page_access_pending_rebuild_shards`, and the last successful
-   checkpoint timestamp.
+   `talon_worker_page_access_pending_rebuild_shards`, and
+   `talon_worker_page_access_checkpoint_timestamp_seconds`. The timestamp marks
+   the latest durable access frame or sealed snapshot. A snapshot can advance
+   it even when publishing its matching log fails and a rebuild remains pending.
 2. Check free disk space, inodes, cache-root permissions, and file/directory
    sync latency. Restore filesystem access so scheduled checkpoints can retry.
-3. Confirm dirty age falls and the checkpoint timestamp advances after recovery.
+3. Confirm pending work and dirty age fall and checkpoint errors stop rising.
    Avoid using repeated restarts to resolve a persistent storage failure.
+
+`talon_worker_page_access_checkpoint_bytes_total` counts durable checkpoint
+bytes, including a log header published before any access frame. A header
+alone leaves the progress timestamp unchanged. The shared 16 MiB shutdown
+allowance charges submitted access writes, including failed submissions.
 
 ### page-gc-scan-lag
 

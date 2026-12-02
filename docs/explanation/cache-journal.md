@@ -180,7 +180,9 @@ Complete/Resolve records, pending intents, allocation accounting and startup
 reconciliation by exact data path. Begin and Complete/Resolve request `Durable`.
 Its business admission permit spans Begin, data I/O and Complete. Pending
 transaction IDs are explicit snapshot payload fields, not overloaded snapshot
-frame LSNs. Startup resolves pending operations and checkpoints before serving.
+frame LSNs. Startup reconciles pending operations and durably appends their
+`Resolve` records before serving. It enables scheduled Catalog checkpoints
+after recovery, including reconciliation.
 Whole and paged stores share this stream's failure status: a failed file mutation
 stops further catalog mutations until restart. Failed eviction preserves runtime
 residency and accounting. Small-store streams remain independent.
@@ -193,8 +195,10 @@ TTI checkpoints, capacity eviction and garbage-ratio policy. Insert requests
 prefix without sealing the active segment. Snapshots retain its durable end and
 any pending tail; startup trims the tail before durably finalizing the prefix.
 Small Store starts checkpoints after catalog activation and payload
-reconciliation. Shutdown stops snapshots, attempts every stream's durable
-payload seal, then flushes bounded access deltas before the catalog checkpoint.
+reconciliation. Shutdown stops scheduling storage checkpoints, drains admitted
+mutations, attempts every small-store stream's durable payload seal, and then
+flushes bounded access deltas. Durable Catalog WAL can remain for replay on
+startup.
 Small objects are not also recorded in
 the paged catalog. Each adapter decides which state is safe to recover.
 
@@ -204,7 +208,7 @@ on the journal runtime (including its timers); it must not import
 Worker types or charge foreground log commits to the maintenance budget.
 Namespace initialization attaches the same Worker budget to each scoped
 catalog and its small-store stream before their writers start, including
-automatic checkpoints of a recovered tail and reconciliation checkpoints.
+automatic checkpoints that cover the recovered tail and reconciliation records.
 Background startup preserves
 the namespace budget instead of replacing the default small-store budget.
 Small-store pressure reclamation checkpoints journal history when payload

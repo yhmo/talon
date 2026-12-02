@@ -1082,11 +1082,7 @@ impl WorkerRuntime {
             active: None,
         };
         let dir = paged.root().join(format!("{shard:02x}"));
-        let probe = dir.clone();
-        if !flush.blocking(move |_| probe.try_exists()).await? {
-            return Ok(0);
-        }
-        let mut writer = Writer::open(
+        let opened = Writer::open(
             &dir,
             paged.page_size(),
             &mut journal,
@@ -1095,7 +1091,17 @@ impl WorkerRuntime {
             Some(budget),
             self.background_io_slots(),
         )
-        .await?;
+        .await;
+        let mut writer = match opened {
+            Ok(Some(writer)) => writer,
+            Ok(None) => return Ok(0),
+            Err(error) => {
+                if !full && journal.full {
+                    life.invalidate_checkpoint_journal(shard);
+                }
+                return Err(error);
+            }
+        };
         let result = async {
             if !full {
                 loop {
@@ -1281,6 +1287,9 @@ impl WorkerRuntime {
         progress.bytes = writer.written();
         progress.saved = writer.made_progress();
         writer.record_progress(&mut journal);
+        if !full && journal.full {
+            life.invalidate_checkpoint_journal(shard);
+        }
         result
     }
 
